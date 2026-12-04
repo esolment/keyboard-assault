@@ -73,10 +73,19 @@ static uint32_t query_device_id(HANDLE hDevice) {
     return id;
 }
 
-// Скрытое окно только для получения WM_INPUT сообщений.
+// Скрытое окно только для получения WM_INPUT и WM_TIMER сообщений.
 static HWND g_msg_window = nullptr;
 
+// Таймер эмуляции мыши (движение и скролл идут по времени).
+static constexpr UINT_PTR kMouseTimerId = 1;
+static bool g_timer_on = false;
+static void on_mouse_timer();  // определена ниже, после g_remapper
+
 static LRESULT CALLBACK RawInputWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_TIMER && wParam == kMouseTimerId) {
+        on_mouse_timer();
+        return 0;
+    }
     if (msg == WM_INPUT) {
         UINT size = 0;
         GetRawInputData(reinterpret_cast<HRAWINPUT>(lParam), RID_INPUT, nullptr, &size, sizeof(RAWINPUTHEADER));
@@ -123,6 +132,7 @@ static void send_vk(DWORD vk, bool down)
                 vk == VK_HOME || vk == VK_END || vk == VK_DELETE ||
                 vk == VK_INSERT || vk == VK_PRIOR || vk == VK_NEXT ||
                 vk == VK_RCONTROL || vk == VK_RMENU ||
+                vk == VK_LWIN || vk == VK_RWIN || vk == VK_APPS ||
                 vk == VK_VOLUME_MUTE || vk == VK_VOLUME_DOWN || vk == VK_VOLUME_UP);
     INPUT inp{};
     inp.type       = INPUT_KEYBOARD;
@@ -139,10 +149,54 @@ public:
     void send(ka::Key key, ka::Action action) override {
         send_vk(ka::to_vk(key), ka::is_down(action));
     }
+
+    // Точное смещение в пикселях через SetCursorPos: SendInput с
+    // MOUSEEVENTF_MOVE прошёл бы через ускорение указателя Windows и
+    // скорость в px/с не соблюдалась бы.
+    void move_mouse(int dx, int dy) override {
+        POINT p;
+        if (GetCursorPos(&p)) SetCursorPos(p.x + dx, p.y + dy);
+    }
+
+    void mouse_button(ka::MouseButton button, ka::Action action) override {
+        const bool down = ka::is_down(action);
+        INPUT inp{};
+        inp.type = INPUT_MOUSE;
+        if (button == ka::MouseButton::Left)
+            inp.mi.dwFlags = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
+        else
+            inp.mi.dwFlags = down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP;
+        SendInput(1, &inp, sizeof(INPUT));
+    }
+
+    // WHEEL_DELTA (120) = один щелчок; меньшие значения — плавный скролл.
+    void scroll(int units) override {
+        INPUT inp{};
+        inp.type          = INPUT_MOUSE;
+        inp.mi.dwFlags    = MOUSEEVENTF_WHEEL;
+        inp.mi.mouseData  = static_cast<DWORD>(units);
+        SendInput(1, &inp, sizeof(INPUT));
+    }
 };
 
 static SendInputOutput g_output;
 static ka::Remapper    g_remapper(g_output);
+
+// Таймер работает только пока идёт движение или скролл.
+static void update_mouse_timer() {
+    const bool need = g_remapper.needs_tick();
+    if (need && !g_timer_on) {
+        g_timer_on = SetTimer(g_msg_window, kMouseTimerId, 10, nullptr) != 0;
+    } else if (!need && g_timer_on) {
+        KillTimer(g_msg_window, kMouseTimerId);
+        g_timer_on = false;
+    }
+}
+
+static void on_mouse_timer() {
+    g_remapper.tick(GetTickCount());
+    update_mouse_timer();
+}
 
 // ─── LL Keyboard Hook ───────────────────────────────────────────────────────
 static LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam)
@@ -167,7 +221,9 @@ static LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lP
     };
 
     // Ядро поглотило событие — в систему оно не уходит.
-    if (g_remapper.handle(ke))
+    const bool handled = g_remapper.handle(ke);
+    update_mouse_timer();
+    if (handled)
         return 1;
 
     return CallNextHookEx(g_hook, nCode, wParam, lParam);
@@ -176,7 +232,12 @@ static LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lP
 // ─── main ───────────────────────────────────────────────────────────────────
 int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
 {
+    // Физические пиксели: иначе при масштабировании экрана SetCursorPos
+    // работает в виртуальных координатах.
+    SetProcessDPIAware();
+
     g_cfg = load_config();
+    g_remapper.set_mouse_settings(g_cfg.mouse);
 
     if (!init_raw_input(hInst))
         return 1;

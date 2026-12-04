@@ -2,6 +2,7 @@
 #include <linux/uinput.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <pwd.h>
 #include <sys/epoll.h>
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
@@ -24,6 +25,10 @@
 
 #define INPUT_DIR "/dev/input"
 
+#ifndef REL_WHEEL_HI_RES
+#define REL_WHEEL_HI_RES 0x0b
+#endif
+
 const std::map<int, char> KEY_CHAR = {
     {KEY_0,'0'},{KEY_1,'1'},{KEY_2,'2'},{KEY_3,'3'},{KEY_4,'4'},
     {KEY_5,'5'},{KEY_6,'6'},{KEY_7,'7'},{KEY_8,'8'},{KEY_9,'9'},
@@ -40,28 +45,52 @@ ka::Config g_cfg;
 
 // ─── Конфиг ────────────────────────────────────────────────────────────────
 
-std::string config_path() {
+// Пути поиска конфига по порядку. Системный сервис (systemd без User=) часто
+// запускается без $HOME, поэтому домашний каталог берём ещё и из passwd.
+std::vector<std::string> config_paths() {
+    std::vector<std::string> paths;
+    auto add = [&](const std::string& p) {
+        if (std::find(paths.begin(), paths.end(), p) == paths.end())
+            paths.push_back(p);
+    };
+
     const char* xdg = getenv("XDG_CONFIG_HOME");
-    if (xdg && *xdg)
-        return std::string(xdg) + "/keyboard-assault/config.ini";
+    if (xdg && *xdg) add(std::string(xdg) + "/keyboard-assault/config.ini");
+
     const char* home = getenv("HOME");
-    if (home && *home)
-        return std::string(home) + "/.config/keyboard-assault/config.ini";
-    return "/etc/keyboard-assault/config.ini";
+    if (home && *home) add(std::string(home) + "/.config/keyboard-assault/config.ini");
+
+    if (struct passwd* pw = getpwuid(geteuid()))
+        if (pw->pw_dir && *pw->pw_dir)
+            add(std::string(pw->pw_dir) + "/.config/keyboard-assault/config.ini");
+
+    add("/etc/keyboard-assault/config.ini");
+    return paths;
 }
 
-// Если файла нет — работаем со значениями по умолчанию.
+// Берёт первый найденный файл; если файлов нет — значения по умолчанию.
+// Что именно загружено, пишется в stderr (journalctl -u keyboard-assault).
 ka::Config load_config() {
-    std::string path = config_path();
-    std::ifstream f(path);
-    if (!f.is_open()) {
+    const std::vector<std::string> paths = config_paths();
+    for (const std::string& path : paths) {
+        std::ifstream f(path);
+        if (!f.is_open()) continue;
+
+        ka::Config cfg = ka::parse_config(f);
         fprintf(stderr,
-            "keyboard-assault: конфиг не найден (%s), использую значения по умолчанию.\n"
-            "Создайте файл со списком vendor:product ID для полного набора функций.\n",
-            path.c_str());
-        return ka::Config{};
+            "keyboard-assault: конфиг загружен: %s\n"
+            "keyboard-assault: мышь: speed=%g fast_speed=%g fast_keys=%zu "
+            "invert_buttons=%s scroll_speed=%g; устройств full_layout: %zu\n",
+            path.c_str(), cfg.mouse.speed, cfg.mouse.fast_speed,
+            cfg.mouse.fast_keys.size(), cfg.mouse.invert_buttons ? "true" : "false",
+            cfg.mouse.scroll_speed, cfg.full_layout_devices.size());
+        return cfg;
     }
-    return ka::parse_config(f);
+
+    fprintf(stderr, "keyboard-assault: конфиг не найден, использую значения по умолчанию. Искал:\n");
+    for (const std::string& path : paths)
+        fprintf(stderr, "  %s\n", path.c_str());
+    return ka::Config{};
 }
 
 // ─── Вывод через uinput ────────────────────────────────────────────────────
@@ -90,6 +119,31 @@ public:
             emit(EV_KEY, ka::to_linux_code(a.key), ka::evdev_value(a.action));
         syn();
     }
+
+    void move_mouse(int dx, int dy) override {
+        if (dx) emit(EV_REL, REL_X, dx);
+        if (dy) emit(EV_REL, REL_Y, dy);
+        syn();
+    }
+
+    void mouse_button(ka::MouseButton button, ka::Action action) override {
+        emit(EV_KEY, button == ka::MouseButton::Left ? BTN_LEFT : BTN_RIGHT,
+             action == ka::Action::Up ? 0 : 1);
+        syn();
+    }
+
+    // Hi-res события дают плавный скролл; обычные REL_WHEEL отправляем по
+    // одному на каждые 120 единиц — для приложений без поддержки hi-res.
+    void scroll(int units) override {
+        emit(EV_REL, REL_WHEEL_HI_RES, units);
+        wheel_acc_ += units;
+        while (wheel_acc_ >= ka::kScrollNotch) { emit(EV_REL, REL_WHEEL,  1); wheel_acc_ -= ka::kScrollNotch; }
+        while (wheel_acc_ <= -ka::kScrollNotch) { emit(EV_REL, REL_WHEEL, -1); wheel_acc_ += ka::kScrollNotch; }
+        syn();
+    }
+
+private:
+    int wheel_acc_ = 0;
 };
 
 // Монотонное время в миллисекундах (переполнение 32 бит безопасно).
@@ -147,7 +201,14 @@ int setup_uinput() {
     ioctl(fd, UI_SET_EVBIT, EV_KEY);
     ioctl(fd, UI_SET_EVBIT, EV_SYN);
     for (int i = 0; i < KEY_MAX; i++)
-        ioctl(fd, UI_SET_KEYBIT, i);
+        ioctl(fd, UI_SET_KEYBIT, i);  // включая BTN_LEFT / BTN_RIGHT
+
+    // Эмуляция мыши: перемещение и колесо.
+    ioctl(fd, UI_SET_EVBIT, EV_REL);
+    ioctl(fd, UI_SET_RELBIT, REL_X);
+    ioctl(fd, UI_SET_RELBIT, REL_Y);
+    ioctl(fd, UI_SET_RELBIT, REL_WHEEL);
+    ioctl(fd, UI_SET_RELBIT, REL_WHEEL_HI_RES);
 
     struct uinput_setup usetup{};
     usetup.id.bustype = BUS_USB;
@@ -317,14 +378,19 @@ bool run_keyboard(const std::string& path) {
     UinputOutput output;
     ka::Remapper remapper(output);
     remapper.set_full_layout(full_layout);
+    remapper.set_mouse_settings(g_cfg.mouse);
 
     struct epoll_event events[16];
     struct input_event ie;
     bool disconnected = false;
 
     while (!disconnected) {
-        int n = epoll_wait(ep, events, 16, -1);
-        if (n < 0) break;
+        // Пока идёт эмуляция мыши, просыпаемся каждые 4 мс; иначе спим.
+        int n = epoll_wait(ep, events, 16, remapper.needs_tick() ? 4 : -1);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
 
         for (int i = 0; i < n && !disconnected; i++) {
             if (events[i].events & (EPOLLHUP | EPOLLERR)) {
@@ -353,6 +419,9 @@ bool run_keyboard(const std::string& path) {
                 disconnected = true;
             }
         }
+
+        if (!disconnected && remapper.needs_tick())
+            remapper.tick(now_ms());
     }
 
     // Сбрасываем виртуальное устройство при любом дисконнекте, иначе

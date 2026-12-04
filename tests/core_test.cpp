@@ -4,6 +4,7 @@
 // Сборка вручную:  g++ -std=c++17 -I. tests/core_test.cpp core/*.cpp -o core_test
 
 #include <cstdio>
+#include <set>
 #include <sstream>
 #include <string>
 
@@ -23,6 +24,7 @@ const char* const kNames[] = {
 
 // Записывает всё, что ядро отправило. Одиночное событие: "Key+" (Down),
 // "Key-" (Up), "Key~" (Repeat). Пакет (send_frame): "[Key+ Key- ...]".
+// Мышь: "Move(dx,dy)", "LMB+"/"LMB-", "RMB+"/"RMB-", "Scroll(units)".
 class RecordingOutput : public ka::Output {
 public:
     void send(ka::Key key, ka::Action action) override { add(fmt(key, action)); }
@@ -35,6 +37,15 @@ public:
         }
         add("[" + frame + "]");
     }
+
+    void move_mouse(int dx, int dy) override {
+        add("Move(" + std::to_string(dx) + "," + std::to_string(dy) + ")");
+    }
+    void mouse_button(ka::MouseButton b, ka::Action a) override {
+        add(std::string(b == ka::MouseButton::Left ? "LMB" : "RMB") +
+            (a == ka::Action::Up ? "-" : "+"));
+    }
+    void scroll(int units) override { add("Scroll(" + std::to_string(units) + ")"); }
 
     // Возвращает записанное с прошлого вызова и очищает журнал.
     std::string take() { std::string r = log_; log_.clear(); return r; }
@@ -63,6 +74,7 @@ struct Harness {
     bool down(ka::Key k, uint32_t adv = 10)   { return ev(k, ka::Action::Down, adv); }
     bool up(ka::Key k, uint32_t adv = 10)     { return ev(k, ka::Action::Up, adv); }
     bool repeat(ka::Key k, uint32_t adv = 10) { return ev(k, ka::Action::Repeat, adv); }
+    void tick(uint32_t advance_ms) { now += advance_ms; r.tick(now); }
 };
 
 void check(bool cond, const char* what = "событие должно быть поглощено ядром") {
@@ -98,8 +110,8 @@ void test_caps_nav() {
     check(h.down(Key::O) && h.up(Key::O), "Caps+O поглощён");
     check_eq(h.out.take(), "Home+ Home- End+ End-", "Caps+U/O → Home/End");
 
-    check(!h.down(Key::A), "Caps+A не трогаем");
-    h.up(Key::A);
+    check(!h.down(Key::B), "Caps+B не трогаем");
+    h.up(Key::B);
     h.out.take();
 }
 
@@ -245,6 +257,372 @@ void test_full_layout_alt_space_is_super_space() {
     check_eq(h.out.take(), "", "up Space ничего не отправляет");
 }
 
+// ─── Caps + C/V/X → Ctrl + C/V/X ───────────────────────────────────────────
+
+void test_caps_clipboard() {
+    Harness h;
+    h.down(Key::CapsLock);
+    check(h.down(Key::C), "Caps+C поглощён");
+    check(h.up(Key::C));
+    check(h.down(Key::V)); check(h.up(Key::V));
+    check(h.down(Key::X)); check(h.up(Key::X));
+    check_eq(h.out.take(),
+             "[LeftCtrl+ C+ C- LeftCtrl-] [LeftCtrl+ V+ V- LeftCtrl-] [LeftCtrl+ X+ X- LeftCtrl-]",
+             "Caps+C/V/X → Ctrl+C/V/X");
+}
+
+void test_clipboard_without_caps_passes() {
+    Harness h;
+    check(!h.down(Key::C), "C без Caps проходит");
+    check(!h.up(Key::C));
+    check_eq(h.out.take(), "", "ничего не отправляется");
+}
+
+void test_clipboard_key_held_before_caps_passes() {
+    Harness h;
+    h.down(Key::V);
+    h.down(Key::CapsLock);
+    check(!h.repeat(Key::V), "автоповтор V, нажатой до Caps, проходит");
+    check(!h.up(Key::V));
+    check_eq(h.out.take(), "", "ничего не отправляется");
+}
+
+void test_clipboard_up_after_caps_released_is_swallowed() {
+    Harness h;
+    h.down(Key::CapsLock);
+    h.down(Key::C);
+    h.out.take();
+    h.up(Key::CapsLock);
+    check(h.up(Key::C), "поздний up C поглощён");
+    check_eq(h.out.take(), "", "ничего не отправляется");
+}
+
+void test_clipboard_with_physical_ctrl() {
+    Harness h;
+    h.down(Key::LeftCtrl);
+    h.down(Key::CapsLock);
+    h.down(Key::C);
+    check_eq(h.out.take(), "[C+ C-]", "физический Ctrl не отпускается");
+}
+
+// ─── Эмуляция мыши ─────────────────────────────────────────────────────────
+
+void test_mouse_move_speed() {
+    Harness h;
+    h.down(Key::CapsLock);
+    check(h.down(Key::D), "Caps+D поглощён");
+    check(h.r.needs_tick(), "нужен tick");
+    h.tick(100);
+    check_eq(h.out.take(), "Move(35,0)", "350 px/с * 0.1 с");
+    h.tick(100);
+    h.up(Key::D, 0);
+    h.out.take();
+    check(!h.r.needs_tick(), "после отпускания tick не нужен");
+    h.tick(100);
+    check_eq(h.out.take(), "", "без нажатых клавиш курсор стоит");
+}
+
+void test_mouse_move_directions() {
+    Harness h;
+    h.down(Key::CapsLock);
+    h.down(Key::A); h.tick(100); check_eq(h.out.take(), "Move(-35,0)", "A влево");
+    h.up(Key::A, 0);
+    h.down(Key::W); h.tick(100); check_eq(h.out.take(), "Move(0,-35)", "W вверх");
+    h.up(Key::W, 0);
+    h.down(Key::S); h.tick(100); check_eq(h.out.take(), "Move(0,35)", "S вниз");
+}
+
+void test_mouse_subpixel_accumulation() {
+    Harness h;
+    h.down(Key::CapsLock);
+    h.down(Key::D);
+    h.tick(10); h.tick(10);
+    check_eq(h.out.take(), "Move(3,0) Move(4,0)", "3.5 px за тик копится: 3 + 4");
+}
+
+void test_mouse_fast_with_space() {
+    Harness h;
+    h.down(Key::CapsLock);
+    h.down(Key::D);
+    check(h.down(Key::Space, 0), "Caps+Space поглощён");
+    h.tick(100);
+    check_eq(h.out.take(), "Move(60,0)", "с Space 600 px/с");
+    h.up(Key::Space, 0);
+    h.tick(100);
+    check_eq(h.out.take(), "Move(35,0)", "после Space снова 350 px/с");
+    h.up(Key::D, 0);
+    h.out.take();
+}
+
+void test_mouse_diagonal_not_faster() {
+    Harness h;
+    h.down(Key::CapsLock);
+    h.down(Key::W); h.down(Key::D, 0);
+    h.tick(100);
+    check_eq(h.out.take(), "Move(24,-24)", "по диагонали 350/sqrt(2) по каждой оси");
+}
+
+void test_mouse_opposite_keys_cancel() {
+    Harness h;
+    h.down(Key::CapsLock);
+    h.down(Key::A); h.down(Key::D, 0);
+    h.tick(100);
+    check_eq(h.out.take(), "", "A+D взаимно гасятся");
+}
+
+void test_mouse_up_integrates_to_event_time() {
+    Harness h;
+    h.down(Key::CapsLock);
+    h.down(Key::D);
+    h.up(Key::D, 50);
+    check_eq(h.out.take(), "Move(17,0)", "путь до отпускания учтён");
+}
+
+void test_mouse_custom_speeds() {
+    Harness h;
+    ka::MouseSettings s;
+    s.speed = 100; s.fast_speed = 200;
+    h.r.set_mouse_settings(s);
+    h.down(Key::CapsLock);
+    h.down(Key::D);
+    h.tick(100);
+    check_eq(h.out.take(), "Move(10,0)", "своя скорость");
+    h.down(Key::Space, 0);
+    h.tick(100);
+    check_eq(h.out.take(), "Move(20,0)", "своя быстрая скорость");
+}
+
+void test_mouse_stops_when_caps_released() {
+    Harness h;
+    h.down(Key::CapsLock);
+    h.down(Key::D);
+    h.up(Key::CapsLock, 0);
+    check(!h.r.needs_tick(), "tick не нужен");
+    h.tick(100);
+    check_eq(h.out.take(), "", "курсор остановлен");
+    check(h.up(Key::D), "поздний up D поглощён");
+    check_eq(h.out.take(), "", "ничего не отправляется");
+}
+
+void test_mouse_repeat_does_not_double_move() {
+    Harness h;
+    h.down(Key::CapsLock);
+    h.down(Key::D);
+    h.out.take();
+    check(h.repeat(Key::D, 0), "автоповтор поглощён");
+    check(h.down(Key::D, 0), "повторный Down (Windows) поглощён");
+    h.tick(100);
+    check_eq(h.out.take(), "Move(35,0)", "скорость не зависит от автоповтора");
+}
+
+void test_mouse_keys_without_caps_pass() {
+    Harness h;
+    for (Key k : {Key::W, Key::A, Key::S, Key::D, Key::E, Key::Q, Key::R, Key::F, Key::Space}) {
+        check(!h.down(k), "без Caps клавиша проходит");
+        check(!h.up(k));
+    }
+    check(!h.r.needs_tick());
+    check_eq(h.out.take(), "", "ничего не отправляется");
+}
+
+void test_mouse_key_held_before_caps_passes() {
+    Harness h;
+    h.down(Key::W);
+    h.down(Key::CapsLock);
+    check(!h.repeat(Key::W), "автоповтор W, нажатой до Caps, проходит");
+    check(!h.r.needs_tick(), "движения нет");
+    check(!h.up(Key::W));
+}
+
+void test_mouse_buttons_inverted_default() {
+    Harness h;
+    h.down(Key::CapsLock);
+    check(h.down(Key::E)); check(h.up(Key::E));
+    check(h.down(Key::Q)); check(h.up(Key::Q));
+    check_eq(h.out.take(), "LMB+ LMB- RMB+ RMB-", "E — левая, Q — правая");
+}
+
+void test_mouse_buttons_not_inverted() {
+    Harness h;
+    ka::MouseSettings s;
+    s.invert_buttons = false;
+    h.r.set_mouse_settings(s);
+    h.down(Key::CapsLock);
+    h.down(Key::E); h.up(Key::E);
+    h.down(Key::Q); h.up(Key::Q);
+    check_eq(h.out.take(), "RMB+ RMB- LMB+ LMB-", "E — правая, Q — левая");
+}
+
+void test_mouse_button_hold_and_repeat() {
+    Harness h;
+    h.down(Key::CapsLock);
+    h.down(Key::E);
+    h.repeat(Key::E);
+    h.repeat(Key::E);
+    check_eq(h.out.take(), "LMB+", "автоповтор не нажимает снова (drag)");
+    h.up(Key::E);
+    check_eq(h.out.take(), "LMB-", "кнопка отпущена");
+}
+
+void test_mouse_button_released_with_caps() {
+    Harness h;
+    h.down(Key::CapsLock);
+    h.down(Key::E);
+    h.out.take();
+    h.up(Key::CapsLock);
+    check_eq(h.out.take(), "LMB-", "кнопка отпускается вместе с Caps");
+    check(h.up(Key::E), "поздний up E поглощён");
+    check_eq(h.out.take(), "", "второго отпускания нет");
+}
+
+void test_mouse_scroll() {
+    Harness h;
+    h.down(Key::CapsLock);
+    h.down(Key::R);
+    check(h.r.needs_tick());
+    h.tick(100);
+    check_eq(h.out.take(), "Scroll(120)", "10 щелчков/с * 0.1 с = 1 щелчок вверх");
+    h.up(Key::R, 0);
+    h.down(Key::F);
+    h.tick(50);
+    check_eq(h.out.take(), "Scroll(-60)", "F — вниз, плавно (полщелчка)");
+}
+
+void test_mouse_scroll_smooth_accumulates() {
+    Harness h;
+    ka::MouseSettings s;
+    s.scroll_speed = 1.25;  // 1.5 единицы за 10 мс
+    h.r.set_mouse_settings(s);
+    h.down(Key::CapsLock);
+    h.down(Key::R);
+    h.out.take();
+    for (int i = 0; i < 4; i++) h.tick(10);
+    check_eq(h.out.take(), "Scroll(1) Scroll(2) Scroll(1) Scroll(2)",
+             "дробные единицы копятся, остаток не теряется");
+}
+
+void test_mouse_scroll_both_keys_cancel() {
+    Harness h;
+    h.down(Key::CapsLock);
+    h.down(Key::R); h.down(Key::F, 0);
+    h.tick(100);
+    check_eq(h.out.take(), "", "R+F гасятся");
+}
+
+void test_mouse_scroll_stops_when_caps_released() {
+    Harness h;
+    h.down(Key::CapsLock);
+    h.down(Key::R);
+    h.up(Key::CapsLock, 0);
+    check(!h.r.needs_tick());
+    h.tick(100);
+    check_eq(h.out.take(), "", "скролл остановлен");
+}
+
+void test_mouse_tick_gap_is_clamped() {
+    Harness h;
+    h.down(Key::CapsLock);
+    h.down(Key::D);
+    h.tick(5000);
+    check_eq(h.out.take(), "Move(35,0)", "после паузы курсор не прыгает (максимум 100 мс)");
+}
+
+void test_mouse_works_in_full_layout() {
+    Harness h(true);
+    h.down(Key::CapsLock);
+    check(h.down(Key::D));
+    h.tick(100);
+    check_eq(h.out.take(), "Move(35,0)", "мышь работает и на full-layout устройствах");
+}
+
+void test_fast_key_custom_letter() {
+    Harness h;
+    ka::MouseSettings s;
+    s.fast_keys = {Key::G};
+    h.r.set_mouse_settings(s);
+    h.down(Key::CapsLock);
+    h.down(Key::S);
+    h.tick(100);
+    check_eq(h.out.take(), "Move(0,35)", "без клавиши ускорения — обычная скорость");
+    check(h.down(Key::G, 0), "Caps+G поглощён");
+    h.tick(100);
+    check_eq(h.out.take(), "Move(0,60)", "с G — ускорение");
+    check(h.up(Key::G, 0), "up G поглощён");
+}
+
+void test_fast_key_right_alt_and_ghost_free_order() {
+    Harness h;
+    ka::MouseSettings s;
+    s.fast_keys = {Key::RightAlt};
+    h.r.set_mouse_settings(s);
+    h.down(Key::CapsLock);
+    check(h.down(Key::RightAlt), "Caps+RightAlt поглощён");
+    h.down(Key::S, 0);
+    h.tick(100);
+    check_eq(h.out.take(), "Move(0,60)", "сначала RightAlt, потом S");
+    check(h.up(Key::RightAlt, 0));
+    check_eq(h.out.take(), "", "RightAlt в систему не уходит");
+}
+
+void test_fast_key_multiple_keys() {
+    Harness h;
+    ka::MouseSettings s;
+    s.fast_keys = {Key::LeftAlt, Key::RightAlt};
+    h.r.set_mouse_settings(s);
+    h.down(Key::CapsLock);
+    h.down(Key::D);
+    h.down(Key::LeftAlt, 0);
+    h.tick(100);
+    check_eq(h.out.take(), "Move(60,0)", "любая из клавиш ускоряет");
+}
+
+void test_fast_key_not_special_when_not_configured() {
+    Harness h;
+    ka::MouseSettings s;
+    s.fast_keys = {Key::G};
+    h.r.set_mouse_settings(s);
+    h.down(Key::CapsLock);
+    check(!h.down(Key::Space), "Space больше не поглощается");
+    check(!h.up(Key::Space));
+    h.down(Key::D);
+    h.down(Key::Space, 0);
+    h.tick(100);
+    check_eq(h.out.take(), "Move(35,0)", "Space не ускоряет");
+}
+
+void test_fast_key_without_caps_passes() {
+    Harness h;
+    ka::MouseSettings s;
+    s.fast_keys = {Key::RightAlt};
+    h.r.set_mouse_settings(s);
+    check(!h.down(Key::RightAlt), "RightAlt без Caps проходит");
+    check(!h.up(Key::RightAlt));
+}
+
+void test_fast_key_held_before_caps_counts() {
+    Harness h;
+    ka::MouseSettings s;
+    s.fast_keys = {Key::RightAlt};
+    h.r.set_mouse_settings(s);
+    h.down(Key::RightAlt);
+    h.down(Key::CapsLock);
+    h.down(Key::D);
+    h.tick(100);
+    check_eq(h.out.take(), "Move(60,0)", "ускорение по физическому состоянию клавиши");
+}
+
+void test_fast_key_none_disables_boost() {
+    Harness h;
+    ka::MouseSettings s;
+    s.fast_keys.clear();
+    h.r.set_mouse_settings(s);
+    h.down(Key::CapsLock);
+    h.down(Key::D);
+    check(!h.down(Key::Space, 0), "Space проходит как обычная клавиша");
+    h.tick(100);
+    check_eq(h.out.take(), "Move(35,0)", "ускорения нет");
+}
+
 // ─── Конфиг ────────────────────────────────────────────────────────────────
 
 void test_config_parsing() {
@@ -270,6 +648,74 @@ void test_config_defaults() {
     ka::Config cfg = ka::parse_config(in);
     check_eq(cfg.secret_sequence, "1234", "secret_sequence по умолчанию");
     check(cfg.full_layout_devices.empty(), "список устройств пуст");
+    check(cfg.mouse.speed == 350.0, "mouse_speed по умолчанию");
+    check(cfg.mouse.fast_speed == 600.0, "mouse_fast_speed по умолчанию");
+    check(cfg.mouse.invert_buttons, "инверсия кнопок включена по умолчанию");
+    check(cfg.mouse.scroll_speed > 0, "scroll_speed по умолчанию положителен");
+}
+
+void test_config_mouse_settings() {
+    std::istringstream in(
+        "mouse_speed = 200\n"
+        "mouse_fast_speed=450.5\n"
+        "mouse_invert_buttons=false\n"
+        "scroll_speed=2.5\n");
+    ka::Config cfg = ka::parse_config(in);
+    check(cfg.mouse.speed == 200.0, "mouse_speed");
+    check(cfg.mouse.fast_speed == 450.5, "mouse_fast_speed");
+    check(!cfg.mouse.invert_buttons, "mouse_invert_buttons=false");
+    check(cfg.mouse.scroll_speed == 2.5, "scroll_speed");
+}
+
+void test_config_mouse_invalid_values_ignored() {
+    std::istringstream in(
+        "mouse_speed=abc\n"
+        "mouse_fast_speed=-5\n"
+        "scroll_speed=0\n"
+        "mouse_invert_buttons=maybe\n");
+    ka::Config cfg = ka::parse_config(in);
+    check(cfg.mouse.speed == 350.0, "некорректная скорость игнорируется");
+    check(cfg.mouse.fast_speed == 600.0, "отрицательная скорость игнорируется");
+    check(cfg.mouse.scroll_speed == ka::MouseSettings{}.scroll_speed, "нулевой скролл игнорируется");
+    check(cfg.mouse.invert_buttons, "некорректный bool игнорируется");
+}
+
+void test_config_fast_key() {
+    using ka::Key;
+    auto parse = [](const char* v) {
+        std::istringstream in(std::string("mouse_fast_key=") + v + "\n");
+        return ka::parse_config(in).mouse.fast_keys;
+    };
+    check(parse("Space") == std::set<Key>{Key::Space}, "Space");
+    check(parse("g") == std::set<Key>{Key::G}, "буква, регистр не важен");
+    check(parse("G") == std::set<Key>{Key::G}, "буква заглавная");
+    check(parse("RightAlt") == std::set<Key>{Key::RightAlt}, "RightAlt");
+    check(parse("right alt") == std::set<Key>{Key::RightAlt}, "пробел в имени");
+    check(parse("Left_Alt") == std::set<Key>{Key::LeftAlt}, "подчёркивание в имени");
+    check(parse("ralt") == std::set<Key>{Key::RightAlt}, "псевдоним ralt");
+    check(parse("alt") == (std::set<Key>{Key::LeftAlt, Key::RightAlt}), "alt = обе");
+    check(parse("LeftAlt, RightShift") == (std::set<Key>{Key::LeftAlt, Key::RightShift}), "список");
+    check(parse("RightMeta") == std::set<Key>{Key::RightMeta}, "правый Win");
+    check(parse("Menu") == std::set<Key>{Key::Menu}, "Menu");
+    check(parse("F9") == std::set<Key>{Key::F9}, "F9");
+    check(parse("5") == std::set<Key>{Key::Num5}, "цифра");
+    check(parse("/") == std::set<Key>{Key::Slash}, "слэш");
+    check(parse("none").empty(), "none — без ускорения");
+}
+
+void test_config_fast_key_invalid_ignored() {
+    using ka::Key;
+    const std::set<Key> def{Key::Space};
+    auto parse = [](const char* v) {
+        std::istringstream in(std::string("mouse_fast_key=") + v + "\n");
+        return ka::parse_config(in).mouse.fast_keys;
+    };
+    check(parse("banana") == def, "неизвестное имя игнорируется");
+    check(parse("") == def, "пустое значение игнорируется");
+    check(parse("W") == def, "W занята управлением");
+    check(parse("e") == def, "E занята управлением");
+    check(parse("CapsLock") == def, "Caps нельзя");
+    check(parse("g, banana") == def, "одно плохое имя — весь список игнорируется");
 }
 
 }  // namespace
@@ -291,8 +737,46 @@ int main() {
     test_full_layout_caps_restores_up_and_slash();
     test_full_layout_alt_becomes_alt_rctrl();
     test_full_layout_alt_space_is_super_space();
+    test_fast_key_custom_letter();
+    test_fast_key_right_alt_and_ghost_free_order();
+    test_fast_key_multiple_keys();
+    test_fast_key_not_special_when_not_configured();
+    test_fast_key_without_caps_passes();
+    test_fast_key_held_before_caps_counts();
+    test_fast_key_none_disables_boost();
     test_config_parsing();
     test_config_defaults();
+    test_caps_clipboard();
+    test_clipboard_without_caps_passes();
+    test_clipboard_key_held_before_caps_passes();
+    test_clipboard_up_after_caps_released_is_swallowed();
+    test_clipboard_with_physical_ctrl();
+    test_mouse_move_speed();
+    test_mouse_move_directions();
+    test_mouse_subpixel_accumulation();
+    test_mouse_fast_with_space();
+    test_mouse_diagonal_not_faster();
+    test_mouse_opposite_keys_cancel();
+    test_mouse_up_integrates_to_event_time();
+    test_mouse_custom_speeds();
+    test_mouse_stops_when_caps_released();
+    test_mouse_repeat_does_not_double_move();
+    test_mouse_keys_without_caps_pass();
+    test_mouse_key_held_before_caps_passes();
+    test_mouse_buttons_inverted_default();
+    test_mouse_buttons_not_inverted();
+    test_mouse_button_hold_and_repeat();
+    test_mouse_button_released_with_caps();
+    test_mouse_scroll();
+    test_mouse_scroll_smooth_accumulates();
+    test_mouse_scroll_both_keys_cancel();
+    test_mouse_scroll_stops_when_caps_released();
+    test_mouse_tick_gap_is_clamped();
+    test_mouse_works_in_full_layout();
+    test_config_mouse_settings();
+    test_config_mouse_invalid_values_ignored();
+    test_config_fast_key();
+    test_config_fast_key_invalid_ignored();
 
     if (g_failures == 0) printf("все тесты прошли\n");
     return g_failures == 0 ? 0 : 1;

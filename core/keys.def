@@ -18,6 +18,8 @@ KA_KEY(RightShift, KEY_RIGHTSHIFT, VK_RSHIFT)
 KA_KEY(LeftAlt,    KEY_LEFTALT,    VK_LMENU)
 KA_KEY(RightAlt,   KEY_RIGHTALT,   VK_RMENU)
 KA_KEY(LeftMeta,   KEY_LEFTMETA,   VK_LWIN)     // Super / Win
+KA_KEY(RightMeta,  KEY_RIGHTMETA,  VK_RWIN)
+KA_KEY(Menu,       KEY_COMPOSE,    VK_APPS)     // клавиша контекстного меню
 
 // Управляющие
 KA_KEY(Space,      KEY_SPACE,      VK_SPACE)

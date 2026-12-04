@@ -3,32 +3,26 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/epoll.h>
-#include <sys/time.h>
 #include <sys/inotify.h>
+#include <sys/ioctl.h>
 #include <dirent.h>
-#include <cstring>
+#include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <cerrno>
-#include <map>
-#include <set>
-#include <vector>
-#include <string>
+#include <cstring>
+#include <ctime>
 #include <algorithm>
+#include <fstream>
+#include <map>
+#include <string>
+#include <vector>
 
-#include "config.h"
+#include "core/config.h"
+#include "core/remapper.h"
+#include "keymap.h"
 
 #define INPUT_DIR "/dev/input"
-#define DELETE_REPEAT_DELAY_US 150000
-
-const std::map<int, int> NAV_MAP = {
-    {KEY_I, KEY_UP},
-    {KEY_J, KEY_LEFT},
-    {KEY_K, KEY_DOWN},
-    {KEY_L, KEY_RIGHT},
-    {KEY_U, KEY_HOME},
-    {KEY_O, KEY_END},
-};
 
 const std::map<int, char> KEY_CHAR = {
     {KEY_0,'0'},{KEY_1,'1'},{KEY_2,'2'},{KEY_3,'3'},{KEY_4,'4'},
@@ -42,7 +36,35 @@ const std::map<int, char> KEY_CHAR = {
 };
 
 int ui_fd = -1;
-Config g_cfg;
+ka::Config g_cfg;
+
+// ─── Конфиг ────────────────────────────────────────────────────────────────
+
+std::string config_path() {
+    const char* xdg = getenv("XDG_CONFIG_HOME");
+    if (xdg && *xdg)
+        return std::string(xdg) + "/keyboard-assault/config.ini";
+    const char* home = getenv("HOME");
+    if (home && *home)
+        return std::string(home) + "/.config/keyboard-assault/config.ini";
+    return "/etc/keyboard-assault/config.ini";
+}
+
+// Если файла нет — работаем со значениями по умолчанию.
+ka::Config load_config() {
+    std::string path = config_path();
+    std::ifstream f(path);
+    if (!f.is_open()) {
+        fprintf(stderr,
+            "keyboard-assault: конфиг не найден (%s), использую значения по умолчанию.\n"
+            "Создайте файл со списком vendor:product ID для полного набора функций.\n",
+            path.c_str());
+        return ka::Config{};
+    }
+    return ka::parse_config(f);
+}
+
+// ─── Вывод через uinput ────────────────────────────────────────────────────
 
 void emit(int type, int code, int value) {
     struct input_event ev{};
@@ -54,31 +76,27 @@ void emit(int type, int code, int value) {
 
 void syn() { emit(EV_SYN, SYN_REPORT, 0); }
 
-void send_key(int code, int value) {
-    emit(EV_KEY, code, value);
-    syn();
-}
+// Реализация ka::Output: события ядра превращаются в события uinput.
+class UinputOutput : public ka::Output {
+public:
+    void send(ka::Key key, ka::Action action) override {
+        emit(EV_KEY, ka::to_linux_code(key), ka::evdev_value(action));
+        syn();
+    }
 
-void send_ctrl_backspace() {
-    emit(EV_KEY, KEY_LEFTCTRL,  1);
-    emit(EV_KEY, KEY_BACKSPACE, 1);
-    emit(EV_KEY, KEY_BACKSPACE, 0);
-    emit(EV_KEY, KEY_LEFTCTRL,  0);
-    syn();
-}
+    // Весь пакет — один SYN_REPORT.
+    void send_frame(std::initializer_list<ka::KeyAction> actions) override {
+        for (const ka::KeyAction& a : actions)
+            emit(EV_KEY, ka::to_linux_code(a.key), ka::evdev_value(a.action));
+        syn();
+    }
+};
 
-void send_super_space() {
-    emit(EV_KEY, KEY_LEFTMETA, 1);
-    emit(EV_KEY, KEY_SPACE,    1);
-    emit(EV_KEY, KEY_SPACE,    0);
-    emit(EV_KEY, KEY_LEFTMETA, 0);
-    syn();
-}
-
-long now_us() {
-    struct timeval tv;
-    gettimeofday(&tv, nullptr);
-    return tv.tv_sec * 1000000L + tv.tv_usec;
+// Монотонное время в миллисекундах (переполнение 32 бит безопасно).
+uint32_t now_ms() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint32_t>(ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
 }
 
 // Сбрасываем все клавиши именно на виртуальном устройстве (uinput),
@@ -104,7 +122,7 @@ bool is_keyboard(int fd) {
 uint32_t get_device_id(int fd) {
     struct input_id id{};
     if (ioctl(fd, EVIOCGID, &id) < 0) return 0;
-    return (static_cast<uint32_t>(id.vendor) << 16) | (static_cast<uint32_t>(id.product) & 0xFFFF);
+    return ka::make_device_id(id.vendor, id.product);
 }
 
 std::vector<std::string> get_event_devices() {
@@ -296,14 +314,9 @@ bool run_keyboard(const std::string& path) {
     ev.data.fd = dev_fd;
     epoll_ctl(ep, EPOLL_CTL_ADD, dev_fd, &ev);
 
-    bool caps_held           = false;
-    bool alt_held            = false;
-    bool ctrl_held           = false;
-    bool shift_held          = false;
-    bool backspace_held      = false;
-    bool backspace_as_delete = false;
-    long last_delete_us = 0;
-    std::set<int> consumed_while_caps;
+    UinputOutput output;
+    ka::Remapper remapper(output);
+    remapper.set_full_layout(full_layout);
 
     struct epoll_event events[16];
     struct input_event ie;
@@ -323,147 +336,17 @@ bool run_keyboard(const std::string& path) {
             while ((r = read(dev_fd, &ie, sizeof(ie))) > 0) {
                 if (ie.type != EV_KEY) continue;
 
-                int keycode  = ie.code;
-                int keystate = ie.value;
+                ka::KeyEvent ke{
+                    ka::from_linux_code(ie.code),
+                    ka::action_from_evdev_value(ie.value),
+                    now_ms(),
+                };
 
-                // Caps Lock — используется только как модификатор
-                if (keycode == KEY_CAPSLOCK) {
-                    caps_held = (keystate != 0);
-                    if (keystate == 0) {
-                        for (int k : consumed_while_caps) {
-                            auto it = NAV_MAP.find(k);
-                            if (it != NAV_MAP.end())
-                                send_key(it->second, 0);
-                        }
-                        consumed_while_caps.clear();
-                    }
-                    continue;
+                // Ядро не занялось событием — пропускаем как есть.
+                if (!remapper.handle(ke)) {
+                    emit(ie.type, ie.code, ie.value);
+                    syn();
                 }
-
-                if (keycode == KEY_LEFTCTRL)  ctrl_held  = (keystate != 0);
-                if (keycode == KEY_LEFTSHIFT) shift_held = (keystate != 0);
-
-                // ─── Функции, доступные только для устройств из
-                // full_layout_devices (обычно — сплит-клавиатуры) ───
-                if (full_layout) {
-
-                    if (keycode == KEY_LEFTALT) {
-                        alt_held = (keystate != 0);
-                        if (keystate == 1) {
-                            emit(EV_KEY, KEY_LEFTALT,   1); syn();
-                            emit(EV_KEY, KEY_RIGHTCTRL, 1); syn();
-                        } else {
-                            emit(EV_KEY, KEY_RIGHTCTRL, 0); syn();
-                            emit(EV_KEY, KEY_LEFTALT,   0); syn();
-                        }
-                        continue;
-                    }
-
-                    // Alt+Space → Super+Space
-                    if (alt_held && keycode == KEY_SPACE) {
-                        if (keystate == 1) {
-                            emit(EV_KEY, KEY_RIGHTCTRL, 0); syn();
-                            emit(EV_KEY, KEY_LEFTALT,   0); syn();
-                            send_super_space();
-                            emit(EV_KEY, KEY_LEFTALT,   1); syn();
-                            emit(EV_KEY, KEY_RIGHTCTRL, 1); syn();
-                        }
-                        continue;
-                    }
-
-                    // Ctrl+F1 → Mute
-                    if (ctrl_held && keycode == KEY_F1) {
-                        emit(EV_KEY, KEY_LEFTCTRL, 0); syn();
-                        send_key(KEY_MUTE, keystate);
-                        continue;
-                    }
-
-                    // Ctrl+F2 → Volume Down
-                    if (ctrl_held && keycode == KEY_F2) {
-                        emit(EV_KEY, KEY_LEFTCTRL, 0); syn();
-                        send_key(KEY_VOLUMEDOWN, keystate);
-                        continue;
-                    }
-
-                    // Ctrl+F3 → Volume Up
-                    if (ctrl_held && keycode == KEY_F3) {
-                        emit(EV_KEY, KEY_LEFTCTRL, 0); syn();
-                        send_key(KEY_VOLUMEUP, keystate);
-                        continue;
-                    }
-
-                    // RightShift → /
-                    if (keycode == KEY_RIGHTSHIFT) {
-                        send_key(KEY_SLASH, keystate);
-                        continue;
-                    }
-
-                    // KEY_UP → RightShift (без Caps)
-                    if (keycode == KEY_UP && !caps_held) {
-                        send_key(KEY_RIGHTSHIFT, keystate);
-                        continue;
-                    }
-
-                    // / → KEY_UP
-                    if (keycode == KEY_SLASH) {
-                        send_key(KEY_UP, keystate);
-                        continue;
-                    }
-                }
-                // ─── конец full_layout-функций ───
-
-                // Shift+Backspace → Delete (базовая функция, всегда доступна)
-                if (keycode == KEY_BACKSPACE && (shift_held || backspace_as_delete)) {
-                    if (keystate == 1 && shift_held) {
-                        backspace_as_delete = true;
-                        emit(EV_KEY, KEY_LEFTSHIFT, 0); syn();
-                        send_key(KEY_DELETE, 1);
-                    } else if (keystate == 0 && backspace_as_delete) {
-                        backspace_as_delete = false;
-                        send_key(KEY_DELETE, 0);
-                    }
-                    continue;
-                }
-
-                // Caps+Backspace → удаление слова
-                if (keycode == KEY_BACKSPACE)
-                    backspace_held = (keystate != 0);
-
-                if (caps_held && backspace_held && keycode == KEY_BACKSPACE) {
-                    long now = now_us();
-                    if (now - last_delete_us > DELETE_REPEAT_DELAY_US) {
-                        send_ctrl_backspace();
-                        last_delete_us = now;
-                    }
-                    continue;
-                }
-
-                // Caps + навигация
-                if (caps_held) {
-                    auto it = NAV_MAP.find(keycode);
-                    if (it != NAV_MAP.end()) {
-                        send_key(it->second, keystate);
-                        if (keystate != 0)
-                            consumed_while_caps.insert(keycode);
-                        else
-                            consumed_while_caps.erase(keycode);
-                        continue;
-                    }
-                }
-
-                // При key-up навигационной клавиши отправляем key-up
-                // замаппленной клавиши, если Caps уже отпущен раньше неё.
-                if (consumed_while_caps.count(keycode) && keystate == 0) {
-                    consumed_while_caps.erase(keycode);
-                    auto it = NAV_MAP.find(keycode);
-                    if (it != NAV_MAP.end())
-                        send_key(it->second, 0);
-                    continue;
-                }
-
-                // Всё остальное — как есть
-                emit(ie.type, keycode, keystate);
-                syn();
             }
 
             if (r == 0 || (r < 0 && errno != EAGAIN && errno != EINTR)) {

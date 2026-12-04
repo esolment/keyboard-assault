@@ -1,34 +1,23 @@
-#pragma once
-#include <windows.h>
-#include <string>
-#include <set>
-#include <fstream>
+#include "config.h"
+
 #include <cstdlib>
-#include <cstdint>
 
-struct Config {
-    std::string secret_sequence = "1234";
-    // vendor<<16 | product
-    std::set<uint32_t> full_layout_devices;
-};
+#include "key.h"
 
-inline std::string trim(const std::string& s) {
+namespace ka {
+
+namespace {
+
+std::string trim(const std::string& s) {
     size_t a = s.find_first_not_of(" \t\r\n");
     if (a == std::string::npos) return "";
     size_t b = s.find_last_not_of(" \t\r\n");
     return s.substr(a, b - a + 1);
 }
 
-inline std::string config_path() {
-    char buf[MAX_PATH];
-    DWORD n = GetModuleFileNameA(nullptr, buf, MAX_PATH);
-    std::string exe = (n > 0) ? std::string(buf, n) : "keyboard_remap.exe";
-    size_t slash = exe.find_last_of("\\/");
-    std::string dir = (slash == std::string::npos) ? "." : exe.substr(0, slash);
-    return dir + "\\config.ini";
-}
+}  // namespace
 
-inline bool parse_vendor_product(const std::string& line, uint32_t& out) {
+bool parse_vendor_product(const std::string& line, uint32_t& out_device_id) {
     size_t colon = line.find(':');
     if (colon == std::string::npos) return false;
     std::string v = trim(line.substr(0, colon));
@@ -39,23 +28,16 @@ inline bool parse_vendor_product(const std::string& line, uint32_t& out) {
     if (*endp != '\0') return false;
     long prod = strtol(p.c_str(), &endp, 16);
     if (*endp != '\0') return false;
-    out = (static_cast<uint32_t>(vend) << 16) | (static_cast<uint32_t>(prod) & 0xFFFF);
+    out_device_id = make_device_id(static_cast<uint16_t>(vend), static_cast<uint16_t>(prod));
     return true;
 }
 
-inline Config load_config() {
+Config parse_config(std::istream& in) {
     Config cfg;
-    std::string path = config_path();
-    std::ifstream f(path);
-
-    if (!f.is_open()) {
-        // Нет консоли в GUI-режиме — просто продолжаем с дефолтом.
-        return cfg;
-    }
-
     std::string line;
     bool in_devices_section = false;
-    while (std::getline(f, line)) {
+
+    while (std::getline(in, line)) {
         std::string t = trim(line);
         if (t.empty() || t[0] == '#') continue;
 
@@ -76,10 +58,11 @@ inline Config load_config() {
         std::string key = trim(t.substr(0, eq));
         std::string val = trim(t.substr(eq + 1));
 
-        if (key == "secret_sequence" && !val.empty()) {
+        if (key == "secret_sequence" && !val.empty())
             cfg.secret_sequence = val;
-        }
     }
 
     return cfg;
 }
+
+}  // namespace ka

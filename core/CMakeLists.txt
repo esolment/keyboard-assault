@@ -1,0 +1,3 @@
+add_library(keyboard_assault_core STATIC remapper.cpp config.cpp)
+target_include_directories(keyboard_assault_core PUBLIC ${PROJECT_SOURCE_DIR})
+target_compile_features(keyboard_assault_core PUBLIC cxx_std_17)

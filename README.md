@@ -31,6 +31,8 @@ Caps Lock используется исключительно как модиф�
 | `RightShift`   | / ?                       |
 | физический `/` | ↑                         |
 
+С зажатым `Caps` физические `↑` и `/` остаются обычными клавишами (замена не применяется).
+
 Эти сочетания рассчитаны на сплит-клавиатуру, где соответствующие клавиши находятся в неудобных местах. На обычной клавиатуре они не нужны и мешают — поэтому включаются автоматически только для устройств, ID которых указан в конфиге, и не затрагивают остальные клавиатуры.
 
 ---
@@ -114,25 +116,30 @@ cmake --build build
 ./build/linux/keyboard_assault
 ```
 
-### Установка как сервис (systemd, user-сервис)
+### Установка как сервис (systemd)
 
 **1. Установка бинарника и конфига:**
+
+Сервис работает от root, поэтому конфиг должен лежать в домашнем каталоге root. Пишите путь `/root/...` явно: `~` раскрывается в вашей оболочке до `sudo` и указал бы на ваш каталог, а не на `/root`.
 
 ```bash
 sudo cp build/linux/keyboard_assault /usr/local/bin/keyboard-assault
 sudo chmod +x /usr/local/bin/keyboard-assault
 
-mkdir -p ~/.config/keyboard-assault
-cp config.example.ini ~/.config/keyboard-assault/config.ini
+sudo mkdir -p /root/.config/keyboard-assault
+sudo cp config.example.ini /root/.config/keyboard-assault/config.ini
 ```
 
-Отредактируйте `~/.config/keyboard-assault/config.ini` под свои устройства.
+Отредактируйте конфиг под свои устройства:
+
+```bash
+sudo nano /root/.config/keyboard-assault/config.ini
+```
 
 **2. Создание сервиса:**
 
 ```bash
-mkdir -p ~/.config/systemd/user
-nano ~/.config/systemd/user/keyboard-assault.service
+sudo nano /etc/systemd/system/keyboard-assault.service
 ```
 
 ```ini
@@ -148,27 +155,29 @@ Restart=always
 RestartSec=3
 
 [Install]
-WantedBy=default.target
+WantedBy=multi-user.target
 ```
 
 **3. Запуск:**
 
 ```bash
-systemctl --user daemon-reload
-systemctl --user enable --now keyboard-assault
+sudo systemctl daemon-reload
+sudo systemctl enable --now keyboard-assault
 ```
 
 **4. Управление:**
 
 ```bash
-systemctl --user stop keyboard-assault
-systemctl --user restart keyboard-assault
-journalctl --user -u keyboard-assault -f
+sudo systemctl stop keyboard-assault
+sudo systemctl restart keyboard-assault
+sudo journalctl -u keyboard-assault -f
 ```
 
 ### Устранение неполадок
 
 **Нет доступа к клавиатуре:**
+
+Системный сервис работает от root, и этой проблемы у него нет. Она возможна только при ручном запуске от обычного пользователя:
 
 ```bash
 sudo usermod -aG input $USER
@@ -181,7 +190,7 @@ sudo usermod -aG input $USER
 ```bash
 cmake --build build
 sudo cp build/linux/keyboard_assault /usr/local/bin/keyboard-assault
-systemctl --user restart keyboard-assault
+sudo systemctl restart keyboard-assault
 ```
 
 **Проверка устройств:**
@@ -288,22 +297,59 @@ Win+R → shell:startup → скопировать ярлык на keyboard_assa
 
 ## Настройка
 
-Секретная последовательность и список устройств задаются в `config.ini` (см. раздел «Конфиг» выше). Изменения в `config.ini` применяются со следующего запуска программы — после правки перезапустите процесс или сервис.
+Изменения в `config.ini` применяются со следующего запуска программы — после правки перезапустите процесс или сервис (`sudo systemctl restart keyboard-assault`).
 
-Навигационная таблица (`NAV_MAP`: Caps+I/J/K/L/U/O) и задержка повтора удаления слова задаются в исходном коде:
+Навигационная таблица (Caps+I/J/K/L/U/O) и задержка повтора удаления слова задаются в исходном коде ядра и одинаковы для Linux и Windows:
 
 ```cpp
-// Linux
-#define DELETE_REPEAT_DELAY_US 150000
+// core/remapper.cpp
+constexpr uint32_t kDeleteRepeatDelayMs = 150;
 
-// Windows
-static const DWORD DELETE_REPEAT_MS = 150;
+const std::map<Key, Key> kCapsNav = {
+    {Key::I, Key::Up},
+    // ...
+};
 ```
 
 После изменений пересоберите проект:
 
 ```bash
 cmake --build build
+```
+
+---
+
+## Устройство проекта
+
+```
+core/                  общая логика, не зависит от ОС
+  keys.def             таблица клавиш: имя, код evdev (Linux), virtual-key (Windows)
+  key.h                Key / Action / KeyEvent
+  remapper.h/.cpp      все сочетания и состояние модификаторов
+  config.h/.cpp        разбор config.ini
+linux/                 evdev + uinput: поиск клавиатуры, чтение событий, вывод
+windows/               WH_KEYBOARD_LL + Raw Input + SendInput
+tests/core_test.cpp    тесты ядра (без железа и без ОС)
+```
+
+Платформа превращает «родное» событие в `KeyEvent` и передаёт его в `Remapper::handle()`. Если вернулось `true` — ядро уже само отправило замену через `Output`, а исходное событие нужно проглотить; если `false` — пропустить исходное как есть.
+
+### Как добавить новое сочетание
+
+1. Если нужной клавиши нет в `core/keys.def` — добавьте строку `KA_KEY(Имя, KEY_..., VK_...)`.
+2. Допишите метод `handle_...` в `Remapper` (`core/remapper.cpp`) и вызовите его в `Remapper::handle()`. Порядок вызовов важен: первый, кто вернул `true`, забирает событие.
+3. Добавьте тест в `tests/core_test.cpp`.
+
+Код `linux/` и `windows/` при этом менять не нужно. Исключение — Windows: если новая клавиша «extended» (стрелки, Insert, правый Ctrl/Alt и т.п.), добавьте её в список в `send_vk()` в `windows/main.cpp`.
+
+Для новых типов вывода (например, управление мышью) расширьте интерфейс `Output` и реализуйте новые методы в обеих платформах (`UinputOutput` в `linux/main.cpp`, `SendInputOutput` в `windows/main.cpp`); логика при этом остаётся в ядре.
+
+### Тесты
+
+```bash
+cmake -B build -DKEYBOARD_ASSAULT_BUILD_TESTS=ON
+cmake --build build
+ctest --test-dir build --output-on-failure
 ```
 
 ---

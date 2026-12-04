@@ -6,48 +6,48 @@
  * устройства, с которого пришло последнее нажатие (WH_KEYBOARD_LL
  * этого не даёт), чтобы выбрать набор функций по конфигу.
  *
+ * Вся логика ремаппинга живёт в core/ (общая с Linux); здесь только
+ * платформенная обвязка: хук, Raw Input, SendInput, путь к конфигу.
+ *
  * Права администратора не требуются.
  */
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#include <map>
-#include <set>
-#include <string>
 #include <cstdint>
+#include <fstream>
+#include <map>
+#include <string>
 
-#include "config.h"
-
-// ─── Настройки ────────────────────────────────────────────────────────────
-static const DWORD DELETE_REPEAT_MS = 150;
-
-// ─── Навигационная таблица (Caps + key → стрелки/Home/End) ────────────────
-static const std::map<DWORD, DWORD> NAV_MAP = {
-    {'I', VK_UP},
-    {'J', VK_LEFT},
-    {'K', VK_DOWN},
-    {'L', VK_RIGHT},
-    {'U', VK_HOME},
-    {'O', VK_END},
-};
+#include "core/config.h"
+#include "core/remapper.h"
+#include "keymap.h"
 
 // ─── Глобальное состояние ───────────────────────────────────────────────────
 static HHOOK g_hook = nullptr;
-static Config g_cfg;
-
-static bool g_caps_held      = false;
-static bool g_alt_held       = false;
-static bool g_ctrl_held      = false;
-static bool g_shift_held     = false;
-static bool g_backspace_held = false;
-
-static DWORD g_last_delete_ms = 0;
-static std::set<DWORD> g_consumed_while_caps;
+static ka::Config g_cfg;
 
 // Устройство, с которого пришло последнее физическое нажатие
 // (заполняется через Raw Input, читается в LL-хуке).
-static uint32_t g_last_device_id  = 0;
-static bool     g_last_full_layout = false;
+static bool g_last_full_layout = false;
+
+// ─── Конфиг ─────────────────────────────────────────────────────────────────
+// config.ini лежит рядом с exe.
+static std::string config_path() {
+    char buf[MAX_PATH];
+    DWORD n = GetModuleFileNameA(nullptr, buf, MAX_PATH);
+    std::string exe = (n > 0) ? std::string(buf, n) : "keyboard_remap.exe";
+    size_t slash = exe.find_last_of("\\/");
+    std::string dir = (slash == std::string::npos) ? "." : exe.substr(0, slash);
+    return dir + "\\config.ini";
+}
+
+static ka::Config load_config() {
+    std::ifstream f(config_path());
+    // Нет консоли в GUI-режиме — без файла просто работаем с дефолтом.
+    if (!f.is_open()) return ka::Config{};
+    return ka::parse_config(f);
+}
 
 // Кэш: HANDLE устройства Raw Input → vendor<<16|product
 static std::map<HANDLE, uint32_t> g_device_id_cache;
@@ -65,8 +65,8 @@ static uint32_t query_device_id(HANDLE hDevice) {
 
     if (GetRawInputDeviceInfoA(hDevice, RIDI_DEVICEINFO, &info, &size) > 0 &&
         info.dwType == RIM_TYPEKEYBOARD) {
-        id = (static_cast<uint32_t>(info.hid.dwVendorId) << 16) |
-             (static_cast<uint32_t>(info.hid.dwProductId) & 0xFFFF);
+        id = ka::make_device_id(static_cast<uint16_t>(info.hid.dwVendorId),
+                                static_cast<uint16_t>(info.hid.dwProductId));
     }
 
     g_device_id_cache[hDevice] = id;
@@ -86,7 +86,6 @@ static LRESULT CALLBACK RawInputWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 RAWINPUT* raw = reinterpret_cast<RAWINPUT*>(buf);
                 if (raw->header.dwType == RIM_TYPEKEYBOARD) {
                     uint32_t id = query_device_id(raw->header.hDevice);
-                    g_last_device_id   = id;
                     g_last_full_layout = g_cfg.full_layout_devices.count(id) > 0;
                 }
             }
@@ -115,9 +114,11 @@ static bool init_raw_input(HINSTANCE hInst) {
     return RegisterRawInputDevices(&rid, 1, sizeof(rid)) == TRUE;
 }
 
-// ─── SendInput helpers ──────────────────────────────────────────────────────
+// ─── Вывод через SendInput ──────────────────────────────────────────────────
 static void send_vk(DWORD vk, bool down)
 {
+    // Extended-клавиши: для них SendInput требует KEYEVENTF_EXTENDEDKEY.
+    // Добавляя в keys.def новую клавишу из этой группы, допишите её сюда.
     bool ext = (vk == VK_UP || vk == VK_DOWN || vk == VK_LEFT || vk == VK_RIGHT ||
                 vk == VK_HOME || vk == VK_END || vk == VK_DELETE ||
                 vk == VK_INSERT || vk == VK_PRIOR || vk == VK_NEXT ||
@@ -131,21 +132,17 @@ static void send_vk(DWORD vk, bool down)
     SendInput(1, &inp, sizeof(INPUT));
 }
 
-static void send_ctrl_backspace()
-{
-    send_vk(VK_CONTROL, true);
-    send_vk(VK_BACK,    true);
-    send_vk(VK_BACK,    false);
-    send_vk(VK_CONTROL, false);
-}
+// Реализация ka::Output: события ядра превращаются в SendInput.
+// Автоповтор (Action::Repeat) на Windows — это просто ещё одно нажатие.
+class SendInputOutput : public ka::Output {
+public:
+    void send(ka::Key key, ka::Action action) override {
+        send_vk(ka::to_vk(key), ka::is_down(action));
+    }
+};
 
-static void send_win_space()
-{
-    send_vk(VK_LWIN,  true);
-    send_vk(VK_SPACE, true);
-    send_vk(VK_SPACE, false);
-    send_vk(VK_LWIN,  false);
-}
+static SendInputOutput g_output;
+static ka::Remapper    g_remapper(g_output);
 
 // ─── LL Keyboard Hook ───────────────────────────────────────────────────────
 static LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam)
@@ -154,132 +151,24 @@ static LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lP
         return CallNextHookEx(g_hook, nCode, wParam, lParam);
 
     auto* kb   = reinterpret_cast<KBDLLHOOKSTRUCT*>(lParam);
-    DWORD vk   = kb->vkCode;
     bool  down = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
 
     // Пропускаем события от нашего же SendInput
     if (kb->flags & LLKHF_INJECTED)
         return CallNextHookEx(g_hook, nCode, wParam, lParam);
 
-    bool full_layout = g_last_full_layout;
+    // Набор функций зависит от устройства, с которого пришло нажатие.
+    g_remapper.set_full_layout(g_last_full_layout);
 
-    // CapsLock — только отслеживаем, не пропускаем в систему
-    if (vk == VK_CAPITAL) {
-        g_caps_held = down;
-        if (!down) {
-            for (DWORD k : g_consumed_while_caps) {
-                auto it = NAV_MAP.find(k);
-                if (it != NAV_MAP.end())
-                    send_vk(it->second, false);
-            }
-            g_consumed_while_caps.clear();
-        }
+    ka::KeyEvent ke{
+        ka::from_vk(kb->vkCode),
+        down ? ka::Action::Down : ka::Action::Up,
+        static_cast<uint32_t>(kb->time),
+    };
+
+    // Ядро поглотило событие — в систему оно не уходит.
+    if (g_remapper.handle(ke))
         return 1;
-    }
-
-    if (vk == VK_LCONTROL) g_ctrl_held  = down;
-    if (vk == VK_LSHIFT)   g_shift_held = down;
-
-    // ─── Функции, доступные только для устройств из
-    // full_layout_devices (обычно — сплит-клавиатуры) ───
-    if (full_layout) {
-
-        if (vk == VK_LMENU) {
-            g_alt_held = down;
-            if (down) {
-                send_vk(VK_LMENU,    true);
-                send_vk(VK_RCONTROL, true);
-            } else {
-                send_vk(VK_RCONTROL, false);
-                send_vk(VK_LMENU,    false);
-            }
-            return 1;
-        }
-
-        // Alt+Space → Win+Space
-        if (g_alt_held && vk == VK_SPACE) {
-            if (down) {
-                send_vk(VK_RCONTROL, false);
-                send_vk(VK_LMENU,    false);
-                send_win_space();
-                send_vk(VK_LMENU,    true);
-                send_vk(VK_RCONTROL, true);
-            }
-            return 1;
-        }
-
-        // Ctrl+F1 → Mute, Ctrl+F2 → VolDown, Ctrl+F3 → VolUp
-        if (g_ctrl_held && (vk == VK_F1 || vk == VK_F2 || vk == VK_F3)) {
-            send_vk(VK_LCONTROL, false);
-            DWORD t = (vk == VK_F1) ? VK_VOLUME_MUTE :
-                      (vk == VK_F2) ? VK_VOLUME_DOWN : VK_VOLUME_UP;
-            send_vk(t, down);
-            return 1;
-        }
-
-        // RightShift → /
-        if (vk == VK_RSHIFT) {
-            send_vk(VK_OEM_2, down);
-            return 1;
-        }
-
-        // Up → RightShift (без Caps)
-        if (vk == VK_UP && !g_caps_held) {
-            send_vk(VK_RSHIFT, down);
-            return 1;
-        }
-
-        // / → Up (без Caps)
-        if (vk == VK_OEM_2 && !g_caps_held) {
-            send_vk(VK_UP, down);
-            return 1;
-        }
-    }
-    // ─── конец full_layout-функций ───
-    else {
-        // На "базовых" устройствах Alt и остальные модификаторы должны
-        // работать как обычно — просто отслеживаем Alt для консистентности.
-        if (vk == VK_LMENU) g_alt_held = down;
-    }
-
-    // Shift+Backspace → Delete (базовая функция, всегда доступна)
-    if (g_shift_held && vk == VK_BACK) {
-        send_vk(VK_LSHIFT, false);
-        send_vk(VK_DELETE, down);
-        return 1;
-    }
-
-    // Caps+Backspace → удалить слово (с повтором)
-    if (vk == VK_BACK) g_backspace_held = down;
-    if (g_caps_held && g_backspace_held && vk == VK_BACK) {
-        if (down) {
-            DWORD now = GetTickCount();
-            if (now - g_last_delete_ms > DELETE_REPEAT_MS) {
-                send_ctrl_backspace();
-                g_last_delete_ms = now;
-            }
-        }
-        return 1;
-    }
-
-    // Caps + навигация
-    if (g_caps_held) {
-        auto it = NAV_MAP.find(vk);
-        if (it != NAV_MAP.end()) {
-            send_vk(it->second, down);
-            if (down) g_consumed_while_caps.insert(vk);
-            return 1;
-        }
-    }
-
-    // Key-up клавиш, съеденных в режиме Caps
-    if (!down && g_consumed_while_caps.count(vk)) {
-        g_consumed_while_caps.erase(vk);
-        auto it = NAV_MAP.find(vk);
-        if (it != NAV_MAP.end())
-            send_vk(it->second, false);
-        return 1;
-    }
 
     return CallNextHookEx(g_hook, nCode, wParam, lParam);
 }

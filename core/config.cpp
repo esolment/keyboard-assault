@@ -5,9 +5,6 @@
 #include <cmath>
 #include <cstdlib>
 #include <map>
-#include <vector>
-
-#include "key.h"
 
 namespace ka {
 
@@ -18,6 +15,13 @@ std::string trim(const std::string& s) {
     if (a == std::string::npos) return "";
     size_t b = s.find_last_not_of(" \t\r\n");
     return s.substr(a, b - a + 1);
+}
+
+std::string lower(const std::string& s) {
+    std::string r = s;
+    std::transform(r.begin(), r.end(), r.begin(),
+                   [](unsigned char c) { return std::tolower(c); });
+    return r;
 }
 
 // Положительное конечное число; иначе false и out не меняется.
@@ -31,9 +35,7 @@ bool parse_positive_double(const std::string& s, double& out) {
 }
 
 bool parse_bool(const std::string& s, bool& out) {
-    std::string v = s;
-    std::transform(v.begin(), v.end(), v.begin(),
-                   [](unsigned char c) { return std::tolower(c); });
+    std::string v = lower(s);
     if (v == "true" || v == "1" || v == "yes" || v == "on")  { out = true;  return true; }
     if (v == "false" || v == "0" || v == "no" || v == "off") { out = false; return true; }
     return false;
@@ -75,32 +77,112 @@ const std::map<std::string, std::vector<Key>>& key_names() {
         t["bksp"] = {Key::Backspace};    t["del"] = {Key::Delete};
         t["ins"] = {Key::Insert};        t["pgup"] = {Key::PageUp};
         t["pgdn"] = {Key::PageDown};     t["spacebar"] = {Key::Space};
-        t["/"] = {Key::Slash};           t["apps"] = t["compose"] = {Key::Menu};
+        t["apps"] = t["compose"] = {Key::Menu};
+        t["semi"] = {Key::Semicolon};    t["quote"] = {Key::Apostrophe};
+        t["lbracket"] = t["leftbrace"] = {Key::LeftBracket};
+        t["rbracket"] = t["rightbrace"] = {Key::RightBracket};
+        t["backtick"] = t["tilde"] = {Key::Grave};
+        t["dot"] = {Key::Period};
         return t;
     }();
     return table;
 }
 
-bool is_reserved_for_mouse(Key k) {
-    switch (k) {
-        case Key::CapsLock:
-        case Key::W: case Key::A: case Key::S: case Key::D:
-        case Key::E: case Key::Q: case Key::R: case Key::F:
-            return true;
-        default:
-            return false;
+// Клавиши-символы можно писать как есть. Проверяются до нормализации,
+// потому что '-' при нормализации вырезается.
+const std::map<std::string, Key>& symbol_names() {
+    static const std::map<std::string, Key> t = {
+        {";", Key::Semicolon},    {"'", Key::Apostrophe},
+        {"[", Key::LeftBracket},  {"]", Key::RightBracket},
+        {"\\", Key::Backslash},   {"`", Key::Grave},
+        {"-", Key::Minus},        {"=", Key::Equal},
+        {".", Key::Period},       {"/", Key::Slash},
+    };
+    return t;
+}
+
+// Имя клавиши для сообщений.
+const char* key_label(Key k) {
+    static const char* const names[] = {
+        "None",
+#define KA_KEY(name, linux_code, win_vk) #name,
+#include "keys.def"
+#undef KA_KEY
+    };
+    return names[static_cast<size_t>(k)];
+}
+
+// Параметр конфига ↔ поле KeyBindings. Порядок = приоритет при конфликтах:
+// раньше стоящее сочетание клавишу сохраняет, позже стоящее отключается.
+struct BindingDef {
+    const char* name;
+    Key KeyBindings::*field;
+};
+
+const BindingDef kBindingDefs[] = {
+    {"nav_up_key",              &KeyBindings::nav_up},
+    {"nav_left_key",            &KeyBindings::nav_left},
+    {"nav_down_key",            &KeyBindings::nav_down},
+    {"nav_right_key",           &KeyBindings::nav_right},
+    {"nav_home_key",            &KeyBindings::nav_home},
+    {"nav_end_key",             &KeyBindings::nav_end},
+    {"word_delete_key",         &KeyBindings::word_delete},
+    {"copy_key",                &KeyBindings::copy},
+    {"paste_key",               &KeyBindings::paste},
+    {"cut_key",                 &KeyBindings::cut},
+    {"undo_key",                &KeyBindings::undo},
+    {"mouse_move_up_key",       &KeyBindings::mouse_up},
+    {"mouse_move_left_key",     &KeyBindings::mouse_left},
+    {"mouse_move_down_key",     &KeyBindings::mouse_down},
+    {"mouse_move_right_key",    &KeyBindings::mouse_right},
+    {"mouse_left_click_key",    &KeyBindings::click_left},
+    {"mouse_left_click_key2",   &KeyBindings::click_left2},
+    {"mouse_right_click_key",   &KeyBindings::click_right},
+    {"scroll_up_key",           &KeyBindings::scroll_up},
+    {"scroll_down_key",         &KeyBindings::scroll_down},
+    {"mouse_toggle_key",        &KeyBindings::mouse_toggle},
+};
+
+// Одна клавиша может выполнять только одну роль. При конфликте клавишу
+// сохраняет та роль, что идёт раньше (сочетания → ускорение → турбо), остальные
+// отключаются с предупреждением.
+void resolve_conflicts(Config& cfg) {
+    std::map<Key, std::string> owner;
+    auto claim = [&](Key k, const std::string& who) {
+        auto res = owner.emplace(k, who);
+        if (res.second) return true;
+        cfg.warnings.push_back(std::string("клавиша ") + key_label(k) + " уже занята (" +
+                               res.first->second + "), для " + who + " она отключена");
+        return false;
+    };
+
+    for (const BindingDef& d : kBindingDefs) {
+        Key& k = cfg.keys.*(d.field);
+        if (k != Key::None && !claim(k, d.name)) k = Key::None;
+    }
+    for (auto* set : {&cfg.mouse.fast_keys, &cfg.mouse.turbo_keys}) {
+        const char* who = (set == &cfg.mouse.fast_keys) ? "mouse_fast_key" : "mouse_turbo_key";
+        for (auto it = set->begin(); it != set->end();) {
+            if (claim(*it, who)) ++it;
+            else it = set->erase(it);
+        }
     }
 }
 
 }  // namespace
 
-bool parse_fast_keys(const std::string& value, std::set<Key>& out) {
+bool parse_key_set(const std::string& value, std::set<Key>& out) {
     std::set<Key> result;
     size_t pos = 0;
     while (pos <= value.size()) {
         size_t comma = value.find(',', pos);
         std::string item = trim(value.substr(pos, comma == std::string::npos ? comma : comma - pos));
         pos = (comma == std::string::npos) ? value.size() + 1 : comma + 1;
+
+        if (item.empty()) return false;
+
+        auto sym = symbol_names().find(item);
+        if (sym != symbol_names().end()) { result.insert(sym->second); continue; }
 
         std::string name = normalize_name(item);
         if (name.empty()) return false;
@@ -109,11 +191,20 @@ bool parse_fast_keys(const std::string& value, std::set<Key>& out) {
         auto it = key_names().find(name);
         if (it == key_names().end()) return false;
         for (Key k : it->second) {
-            if (is_reserved_for_mouse(k)) return false;
+            if (k == Key::CapsLock) return false;  // Caps — сам модификатор
             result.insert(k);
         }
     }
     out = result;
+    return true;
+}
+
+bool parse_key(const std::string& value, Key& out) {
+    std::set<Key> keys;
+    if (!parse_key_set(value, keys)) return false;
+    if (keys.empty()) { out = Key::None; return true; }
+    if (keys.size() != 1) return false;
+    out = *keys.begin();
     return true;
 }
 
@@ -136,8 +227,15 @@ Config parse_config(std::istream& in) {
     Config cfg;
     std::string line;
     bool in_devices_section = false;
+    int lineno = 0;
+
+    auto warn = [&](const std::string& key, const std::string& val) {
+        cfg.warnings.push_back("строка " + std::to_string(lineno) + ": неверное значение '" +
+                               val + "' для " + key + ", используется значение по умолчанию");
+    };
 
     while (std::getline(in, line)) {
+        lineno++;
         std::string t = trim(line);
         if (t.empty() || t[0] == '#') continue;
 
@@ -158,18 +256,51 @@ Config parse_config(std::istream& in) {
         std::string key = trim(t.substr(0, eq));
         std::string val = trim(t.substr(eq + 1));
 
-        if (key == "secret_sequence" && !val.empty())
-            cfg.secret_sequence = val;
-        else if (key == "mouse_speed")
-            parse_positive_double(val, cfg.mouse.speed);
-        else if (key == "mouse_fast_speed")
-            parse_positive_double(val, cfg.mouse.fast_speed);
-        else if (key == "mouse_invert_buttons")
-            parse_bool(val, cfg.mouse.invert_buttons);
-        else if (key == "mouse_fast_key")
-            parse_fast_keys(val, cfg.mouse.fast_keys);
-        else if (key == "scroll_speed")
-            parse_positive_double(val, cfg.mouse.scroll_speed);
+        if (key == "secret_sequence") {
+            if (!val.empty()) cfg.secret_sequence = val;
+        } else if (key == "mouse_speed") {
+            if (!parse_positive_double(val, cfg.mouse.speed)) warn(key, val);
+        } else if (key == "mouse_fast_speed") {
+            if (!parse_positive_double(val, cfg.mouse.fast_speed)) warn(key, val);
+        } else if (key == "mouse_turbo_speed") {
+            if (lower(val) == "none") cfg.mouse.turbo_speed = 0.0;
+            else if (!parse_positive_double(val, cfg.mouse.turbo_speed)) warn(key, val);
+        } else if (key == "scroll_speed") {
+            if (!parse_positive_double(val, cfg.mouse.scroll_speed)) warn(key, val);
+        } else if (key == "mouse_invert_buttons") {
+            if (!parse_bool(val, cfg.mouse.invert_buttons)) warn(key, val);
+        } else if (key == "mouse_mode") {
+            std::string v = lower(val);
+            if (v == "hold")        cfg.mouse.toggle_mode = false;
+            else if (v == "toggle") cfg.mouse.toggle_mode = true;
+            else warn(key, val);
+        } else if (key == "mouse_led") {
+            if (!val.empty()) cfg.mouse.led = val;
+            else warn(key, val);
+        } else if (key == "mouse_fast_key") {
+            if (!parse_key_set(val, cfg.mouse.fast_keys)) warn(key, val);
+        } else if (key == "mouse_turbo_key") {
+            if (!parse_key_set(val, cfg.mouse.turbo_keys)) warn(key, val);
+        } else {
+            bool known = false;
+            for (const BindingDef& d : kBindingDefs) {
+                if (key != d.name) continue;
+                known = true;
+                if (!parse_key(val, cfg.keys.*(d.field))) warn(key, val);
+                break;
+            }
+            if (!known)
+                cfg.warnings.push_back("строка " + std::to_string(lineno) +
+                                       ": неизвестный параметр '" + key + "'");
+        }
+    }
+
+    resolve_conflicts(cfg);
+
+    // Турбо без скорости не работает — не перехватываем зря его клавиши.
+    if (cfg.mouse.turbo_speed <= 0.0 && !cfg.mouse.turbo_keys.empty()) {
+        cfg.warnings.push_back("mouse_turbo_key задан, но mouse_turbo_speed=none: турбо отключено");
+        cfg.mouse.turbo_keys.clear();
     }
 
     return cfg;

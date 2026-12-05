@@ -40,8 +40,18 @@ KA_KEY(End,        KEY_END,        VK_END)
 KA_KEY(PageUp,     KEY_PAGEUP,     VK_PRIOR)
 KA_KEY(PageDown,   KEY_PAGEDOWN,   VK_NEXT)
 
-// Пунктуация
-KA_KEY(Slash,      KEY_SLASH,      VK_OEM_2)
+// Пунктуация (имена по раскладке US; на других раскладках это те же физические клавиши)
+KA_KEY(Slash,        KEY_SLASH,      VK_OEM_2)
+KA_KEY(Semicolon,    KEY_SEMICOLON,  VK_OEM_1)
+KA_KEY(Apostrophe,   KEY_APOSTROPHE, VK_OEM_7)
+KA_KEY(LeftBracket,  KEY_LEFTBRACE,  VK_OEM_4)
+KA_KEY(RightBracket, KEY_RIGHTBRACE, VK_OEM_6)
+KA_KEY(Backslash,    KEY_BACKSLASH,  VK_OEM_5)
+KA_KEY(Grave,        KEY_GRAVE,      VK_OEM_3)
+KA_KEY(Minus,        KEY_MINUS,      VK_OEM_MINUS)
+KA_KEY(Equal,        KEY_EQUAL,      VK_OEM_PLUS)
+KA_KEY(Comma,        KEY_COMMA,      VK_OEM_COMMA)
+KA_KEY(Period,       KEY_DOT,        VK_OEM_PERIOD)
 
 // Медиа
 KA_KEY(Mute,       KEY_MUTE,       VK_VOLUME_MUTE)

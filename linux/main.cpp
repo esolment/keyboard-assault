@@ -79,11 +79,16 @@ ka::Config load_config() {
         ka::Config cfg = ka::parse_config(f);
         fprintf(stderr,
             "keyboard-assault: конфиг загружен: %s\n"
-            "keyboard-assault: мышь: speed=%g fast_speed=%g fast_keys=%zu "
-            "invert_buttons=%s scroll_speed=%g; устройств full_layout: %zu\n",
-            path.c_str(), cfg.mouse.speed, cfg.mouse.fast_speed,
-            cfg.mouse.fast_keys.size(), cfg.mouse.invert_buttons ? "true" : "false",
+            "keyboard-assault: мышь: speed=%g fast_speed=%g turbo_speed=%g fast_keys=%zu "
+            "turbo_keys=%zu режим=%s led=%s invert_buttons=%s scroll_speed=%g; "
+            "устройств full_layout: %zu\n",
+            path.c_str(), cfg.mouse.speed, cfg.mouse.fast_speed, cfg.mouse.turbo_speed,
+            cfg.mouse.fast_keys.size(), cfg.mouse.turbo_keys.size(),
+            cfg.mouse.toggle_mode ? "toggle" : "hold", cfg.mouse.led.c_str(),
+            cfg.mouse.invert_buttons ? "true" : "false",
             cfg.mouse.scroll_speed, cfg.full_layout_devices.size());
+        for (const std::string& w : cfg.warnings)
+            fprintf(stderr, "keyboard-assault: ВНИМАНИЕ: %s\n", w.c_str());
         return cfg;
     }
 
@@ -108,6 +113,10 @@ void syn() { emit(EV_SYN, SYN_REPORT, 0); }
 // Реализация ka::Output: события ядра превращаются в события uinput.
 class UinputOutput : public ka::Output {
 public:
+    // dev_fd — физическая клавиатура (открыта на запись для EV_LED),
+    // led — значение mouse_led из конфига.
+    UinputOutput(int dev_fd, const std::string& led) : dev_fd_(dev_fd) { parse_led(led); }
+
     void send(ka::Key key, ka::Action action) override {
         emit(EV_KEY, ka::to_linux_code(key), ka::evdev_value(action));
         syn();
@@ -142,8 +151,62 @@ public:
         syn();
     }
 
+    // Лампочка режима мыши (режим переключения).
+    void set_mouse_indicator(bool on) override {
+        switch (led_kind_) {
+            case LedKind::None: break;
+            case LedKind::EvLed: {
+                // Пишем прямо в физическую клавиатуру: клавишу Caps мы
+                // поглощаем, так что штатно её лампочку никто не трогает.
+                struct input_event ev[2]{};
+                ev[0].type = EV_LED; ev[0].code = led_code_; ev[0].value = on ? 1 : 0;
+                ev[1].type = EV_SYN; ev[1].code = SYN_REPORT;
+                if (write(dev_fd_, ev, sizeof(ev)) < 0) warn_led_once();
+                break;
+            }
+            case LedKind::Sysfs: {
+                int fd = open(led_path_.c_str(), O_WRONLY);
+                if (fd < 0 || write(fd, on ? "1" : "0", 1) < 0) warn_led_once();
+                if (fd >= 0) close(fd);
+                break;
+            }
+        }
+    }
+
 private:
-    int wheel_acc_ = 0;
+    enum class LedKind { None, EvLed, Sysfs };
+
+    // none | caps | numlock | scrolllock | имя в /sys/class/leds | /путь
+    void parse_led(const std::string& value) {
+        std::string v;
+        for (unsigned char c : value) v += static_cast<char>(tolower(c));
+        if (v.empty() || v == "none" || v == "off") return;
+        if (v == "caps" || v == "capslock")        { led_kind_ = LedKind::EvLed; led_code_ = LED_CAPSL;   return; }
+        if (v == "numlock" || v == "num")          { led_kind_ = LedKind::EvLed; led_code_ = LED_NUML;    return; }
+        if (v == "scrolllock" || v == "scroll")    { led_kind_ = LedKind::EvLed; led_code_ = LED_SCROLLL; return; }
+        if (value[0] == '/') { led_kind_ = LedKind::Sysfs; led_path_ = value; return; }
+        if (value.find('/') != std::string::npos || value.find("..") != std::string::npos) {
+            fprintf(stderr, "keyboard-assault: mouse_led: недопустимое имя '%s', лампочка отключена\n",
+                    value.c_str());
+            return;
+        }
+        led_kind_ = LedKind::Sysfs;
+        led_path_ = "/sys/class/leds/" + value + "/brightness";
+    }
+
+    void warn_led_once() {
+        if (led_warned_) return;
+        led_warned_ = true;
+        fprintf(stderr, "keyboard-assault: не удалось записать в лампочку (%s)\n",
+                led_kind_ == LedKind::Sysfs ? led_path_.c_str() : "EV_LED клавиатуры");
+    }
+
+    int         dev_fd_;
+    LedKind     led_kind_ = LedKind::None;
+    int         led_code_ = 0;
+    std::string led_path_;
+    bool        led_warned_ = false;
+    int         wheel_acc_ = 0;
 };
 
 // Монотонное время в миллисекундах (переполнение 32 бит безопасно).
@@ -350,7 +413,10 @@ std::string detect_keyboard() {
 }
 
 bool run_keyboard(const std::string& path) {
-    int dev_fd = open(path.c_str(), O_RDONLY | O_NONBLOCK);
+    // На запись — чтобы управлять лампочкой клавиатуры (EV_LED); если не
+    // получилось, работаем только на чтение, без лампочки.
+    int dev_fd = open(path.c_str(), O_RDWR | O_NONBLOCK);
+    if (dev_fd < 0) dev_fd = open(path.c_str(), O_RDONLY | O_NONBLOCK);
     if (dev_fd < 0) { perror("open device"); return false; }
 
     if (ioctl(dev_fd, EVIOCGRAB, 1) < 0) {
@@ -375,10 +441,12 @@ bool run_keyboard(const std::string& path) {
     ev.data.fd = dev_fd;
     epoll_ctl(ep, EPOLL_CTL_ADD, dev_fd, &ev);
 
-    UinputOutput output;
+    UinputOutput output(dev_fd, g_cfg.mouse.led);
     ka::Remapper remapper(output);
     remapper.set_full_layout(full_layout);
-    remapper.set_mouse_settings(g_cfg.mouse);
+    remapper.configure(g_cfg);
+    // Лампочка нужна только в режиме переключения; стартуем с выключенной.
+    if (g_cfg.mouse.toggle_mode) output.set_mouse_indicator(false);
 
     struct epoll_event events[16];
     struct input_event ie;
@@ -427,6 +495,7 @@ bool run_keyboard(const std::string& path) {
     // Сбрасываем виртуальное устройство при любом дисконнекте, иначе
     // последняя нажатая клавиша залипает до следующего нажатия.
     release_all_virtual_keys();
+    if (g_cfg.mouse.toggle_mode) output.set_mouse_indicator(false);
 
     ioctl(dev_fd, EVIOCGRAB, 0);
     close(dev_fd);

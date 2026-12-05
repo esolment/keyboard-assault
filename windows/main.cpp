@@ -237,7 +237,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
     SetProcessDPIAware();
 
     g_cfg = load_config();
-    g_remapper.set_mouse_settings(g_cfg.mouse);
+    g_remapper.configure(g_cfg);
 
     if (!init_raw_input(hInst))
         return 1;

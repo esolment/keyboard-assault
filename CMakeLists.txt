@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 4.2)
-project(keyboard_assault VERSION 2.0.0 LANGUAGES CXX)
+project(keyboard_assault VERSION 2.1.0 LANGUAGES CXX)
 
 # Общее ядро: вся логика ремаппинга и разбор конфига.
 add_subdirectory(core)

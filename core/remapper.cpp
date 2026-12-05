@@ -1,6 +1,5 @@
 #include "remapper.h"
 
-#include <cmath>
 #include <map>
 
 namespace ka {
@@ -10,23 +9,6 @@ namespace {
 // Минимальный интервал между повторами Ctrl+Backspace при удержании
 // Caps+Backspace.
 constexpr uint32_t kDeleteRepeatDelayMs = 150;
-
-// Caps + клавиша → навигация.
-const std::map<Key, Key> kCapsNav = {
-    {Key::I, Key::Up},
-    {Key::J, Key::Left},
-    {Key::K, Key::Down},
-    {Key::L, Key::Right},
-    {Key::U, Key::Home},
-    {Key::O, Key::End},
-};
-
-// Caps + клавиша → Ctrl + та же клавиша.
-const std::map<Key, Key> kCapsClipboard = {
-    {Key::C, Key::C},
-    {Key::V, Key::V},
-    {Key::X, Key::X},
-};
 
 // Максимальный шаг интегрирования движения: после паузы (зависание,
 // сон) курсор не должен прыгать.
@@ -40,6 +22,43 @@ const std::map<Key, Key> kCtrlMedia = {
 };
 
 }  // namespace
+
+// Строит таблицы «физическая клавиша → действие» из настроек.
+// Key::None (сочетание отключено) в таблицы не попадает.
+void Remapper::rebuild_maps() {
+    nav_map_.clear();
+    clip_map_.clear();
+    mouse_roles_.clear();
+
+    auto add = [](auto& map, Key from, auto to) {
+        if (from != Key::None) map[from] = to;
+    };
+
+    add(nav_map_, bindings_.nav_up,    Key::Up);
+    add(nav_map_, bindings_.nav_left,  Key::Left);
+    add(nav_map_, bindings_.nav_down,  Key::Down);
+    add(nav_map_, bindings_.nav_right, Key::Right);
+    add(nav_map_, bindings_.nav_home,  Key::Home);
+    add(nav_map_, bindings_.nav_end,   Key::End);
+
+    add(clip_map_, bindings_.copy,  Key::C);
+    add(clip_map_, bindings_.paste, Key::V);
+    add(clip_map_, bindings_.cut,   Key::X);
+    add(clip_map_, bindings_.undo,  Key::Z);
+
+    add(mouse_roles_, bindings_.mouse_up,    MouseRole::MoveUp);
+    add(mouse_roles_, bindings_.mouse_down,  MouseRole::MoveDown);
+    add(mouse_roles_, bindings_.mouse_left,  MouseRole::MoveLeft);
+    add(mouse_roles_, bindings_.mouse_right, MouseRole::MoveRight);
+    add(mouse_roles_, bindings_.scroll_up,   MouseRole::ScrollUp);
+    add(mouse_roles_, bindings_.scroll_down, MouseRole::ScrollDown);
+
+    // Инверсия меняет роли двух основных клавиш; вторая левая — всегда левая.
+    const bool inv = mouse_cfg_.invert_buttons;
+    add(mouse_roles_, bindings_.click_left,  inv ? MouseRole::ClickLeft  : MouseRole::ClickRight);
+    add(mouse_roles_, bindings_.click_right, inv ? MouseRole::ClickRight : MouseRole::ClickLeft);
+    add(mouse_roles_, bindings_.click_left2, MouseRole::ClickLeft);
+}
 
 bool Remapper::handle(const KeyEvent& e) {
     // Сначала доводим движение мыши до момента события, чтобы смена
@@ -94,13 +113,14 @@ bool Remapper::handle_caps(const KeyEvent& e) {
         // Caps отпущен раньше навигационной клавиши — отпускаем её замену,
         // иначе стрелка залипнет.
         for (Key k : nav_consumed_) {
-            auto it = kCapsNav.find(k);
-            if (it != kCapsNav.end())
+            auto it = nav_map_.find(k);
+            if (it != nav_map_.end())
                 out_.send(it->second, Action::Up);
         }
         nav_consumed_.clear();
-        // Без Caps эмуляция мыши останавливается, кнопки отпускаются.
-        stop_mouse();
+        // Режим «зажатие»: без Caps мышь останавливается, кнопки отпускаются.
+        // В режиме переключения Caps на мышь не влияет.
+        if (!mouse_cfg_.toggle_mode) stop_mouse();
     }
     return true;
 }
@@ -190,8 +210,16 @@ bool Remapper::handle_shift_backspace(const KeyEvent& e) {
 
 // ─── Caps+Backspace → удалить слово (Ctrl+Backspace) с повтором ────────────
 bool Remapper::handle_caps_backspace(const KeyEvent& e) {
-    if (e.key != Key::Backspace) return false;
-    if (!caps_ || !is_down(e.action)) return false;
+    if (bindings_.word_delete == Key::None || e.key != bindings_.word_delete) return false;
+
+    if (e.action == Action::Up)
+        return word_consumed_.erase(e.key) > 0;
+
+    if (!word_consumed_.count(e.key)) {
+        // Не наше: Caps не зажат или клавиша была нажата раньше Caps.
+        if (!caps_ || !fresh_) return false;
+        word_consumed_.insert(e.key);
+    }
 
     if (!has_last_delete_ || e.time_ms - last_delete_ms_ > kDeleteRepeatDelayMs) {
         tap_chord(Key::LeftCtrl, Key::Backspace);
@@ -205,8 +233,8 @@ bool Remapper::handle_caps_backspace(const KeyEvent& e) {
 bool Remapper::handle_caps_nav(const KeyEvent& e) {
     if (!caps_) return false;
 
-    auto it = kCapsNav.find(e.key);
-    if (it == kCapsNav.end()) return false;
+    auto it = nav_map_.find(e.key);
+    if (it == nav_map_.end()) return false;
 
     out_.send(it->second, e.action);
     if (is_down(e.action))
@@ -216,10 +244,10 @@ bool Remapper::handle_caps_nav(const KeyEvent& e) {
     return true;
 }
 
-// ─── Caps + C/V/X → Ctrl+C/V/X ─────────────────────────────────────────────
+// ─── Caps + C/V/X/Z → Ctrl + C/V/X/Z ───────────────────────────────────────
 bool Remapper::handle_caps_clipboard(const KeyEvent& e) {
-    auto it = kCapsClipboard.find(e.key);
-    if (it == kCapsClipboard.end()) return false;
+    auto it = clip_map_.find(e.key);
+    if (it == clip_map_.end()) return false;
 
     if (e.action == Action::Up)
         return clip_consumed_.erase(e.key) > 0;
@@ -238,90 +266,114 @@ bool Remapper::handle_caps_clipboard(const KeyEvent& e) {
     return true;
 }
 
-// ─── Caps + WASD/E/Q/R/F (+ клавиша ускорения) → эмуляция мыши ─────────────────────────────
+// ─── Эмуляция мыши ─────────────────────────────────────────────────────────
+// Берёт клавиши движения, кликов, скролла, ускорения, турбо и переключателя
+// режима. «Зажатие»: действуют, пока зажат Caps. «Переключение»: действуют,
+// пока режим мыши включён; сам переключатель всегда работает с Caps.
 bool Remapper::handle_caps_mouse(const KeyEvent& e) {
-    // W/A/S/D/E/Q/R/F — управление; клавиша ускорения (по конфигу) — только
-    // модификатор: поглощается вместе с Caps, но сама ничего не отправляет.
-    switch (e.key) {
-        case Key::W: case Key::A: case Key::S: case Key::D:
-        case Key::E: case Key::Q: case Key::R: case Key::F:
-            break;
-        default:
-            if (!mouse_cfg_.fast_keys.count(e.key)) return false;
-    }
+    const Key k = e.key;
+    const bool is_toggle = mouse_cfg_.toggle_mode &&
+                           bindings_.mouse_toggle != Key::None && k == bindings_.mouse_toggle;
+    const bool is_mouse_key = mouse_roles_.count(k) > 0 ||
+                              mouse_cfg_.fast_keys.count(k) > 0 ||
+                              mouse_cfg_.turbo_keys.count(k) > 0;
+    if (!is_toggle && !is_mouse_key) return false;
 
     if (e.action == Action::Up) {
-        if (mouse_consumed_.erase(e.key) == 0) return false;
-        release_mouse_key(e.key);
+        if (mouse_consumed_.erase(k) == 0) return false;
+        release_mouse_key(k);
         return true;
     }
 
-    if (mouse_consumed_.count(e.key)) return true;  // автоповтор нашей клавиши
+    if (mouse_consumed_.count(k)) return true;  // автоповтор нашей клавиши
 
-    // Не наше: Caps не зажат или клавиша была нажата раньше Caps.
-    if (!caps_ || !fresh_) return false;
+    // Остальное — только свежее нажатие: клавиша, нажатая раньше Caps
+    // (или раньше включения режима), остаётся обычной.
+    if (!fresh_) return false;
 
-    mouse_consumed_.insert(e.key);
-    press_mouse_key(e.key);
+    if (is_toggle) {
+        if (!caps_) return false;
+        mouse_consumed_.insert(k);
+        set_mouse_mode(!mouse_on_);
+        return true;
+    }
+
+    if (!mouse_enabled()) return false;
+    mouse_consumed_.insert(k);
+    press_mouse_key(k);
     return true;
 }
 
+void Remapper::set_mouse_mode(bool on) {
+    if (mouse_on_ == on) return;
+    mouse_on_ = on;
+    if (!on) stop_mouse();
+    out_.set_mouse_indicator(on);
+}
+
 void Remapper::press_mouse_key(Key k) {
-    switch (k) {
-        case Key::W: move_up_    = true; break;
-        case Key::S: move_down_  = true; break;
-        case Key::A: move_left_  = true; break;
-        case Key::D: move_right_ = true; break;
-        case Key::R: scroll_up_  = true; break;
-        case Key::F: scroll_down_ = true; break;
-        case Key::E:
-        case Key::Q: {
-            // По умолчанию (инверсия): E — левая, Q — правая.
-            const bool left = (k == Key::E) == mouse_cfg_.invert_buttons;
-            bool& held = left ? left_btn_held_ : right_btn_held_;
-            held = true;
-            out_.mouse_button(left ? MouseButton::Left : MouseButton::Right, Action::Down);
+    auto it = mouse_roles_.find(k);
+    if (it == mouse_roles_.end()) return;  // ускорение/турбо учитываются через down_
+
+    switch (it->second) {
+        case MouseRole::MoveUp:     move_up_     = true; break;
+        case MouseRole::MoveDown:   move_down_   = true; break;
+        case MouseRole::MoveLeft:   move_left_   = true; break;
+        case MouseRole::MoveRight:  move_right_  = true; break;
+        case MouseRole::ScrollUp:   scroll_up_   = true; break;
+        case MouseRole::ScrollDown: scroll_down_ = true; break;
+        case MouseRole::ClickLeft:
+            if (left_btn_keys_.empty()) out_.mouse_button(MouseButton::Left, Action::Down);
+            left_btn_keys_.insert(k);
             break;
-        }
-        default: break;  // клавиша ускорения — учитывается через down_
+        case MouseRole::ClickRight:
+            if (right_btn_keys_.empty()) out_.mouse_button(MouseButton::Right, Action::Down);
+            right_btn_keys_.insert(k);
+            break;
     }
 }
 
 void Remapper::release_mouse_key(Key k) {
-    switch (k) {
-        case Key::W: move_up_    = false; break;
-        case Key::S: move_down_  = false; break;
-        case Key::A: move_left_  = false; break;
-        case Key::D: move_right_ = false; break;
-        case Key::R: scroll_up_  = false; break;
-        case Key::F: scroll_down_ = false; break;
-        case Key::E:
-        case Key::Q: {
-            const bool left = (k == Key::E) == mouse_cfg_.invert_buttons;
-            bool& held = left ? left_btn_held_ : right_btn_held_;
-            if (held) {
-                held = false;
-                out_.mouse_button(left ? MouseButton::Left : MouseButton::Right, Action::Up);
-            }
+    auto it = mouse_roles_.find(k);
+    if (it == mouse_roles_.end()) return;
+
+    switch (it->second) {
+        case MouseRole::MoveUp:     move_up_     = false; break;
+        case MouseRole::MoveDown:   move_down_   = false; break;
+        case MouseRole::MoveLeft:   move_left_   = false; break;
+        case MouseRole::MoveRight:  move_right_  = false; break;
+        case MouseRole::ScrollUp:   scroll_up_   = false; break;
+        case MouseRole::ScrollDown: scroll_down_ = false; break;
+        case MouseRole::ClickLeft:
+            if (left_btn_keys_.erase(k) && left_btn_keys_.empty())
+                out_.mouse_button(MouseButton::Left, Action::Up);
             break;
-        }
-        default: break;
+        case MouseRole::ClickRight:
+            if (right_btn_keys_.erase(k) && right_btn_keys_.empty())
+                out_.mouse_button(MouseButton::Right, Action::Up);
+            break;
     }
 }
 
-// Caps отпущен: останавливаем движение и скролл, отпускаем кнопки мыши.
+// Мышь выключена: останавливаем движение и скролл, отпускаем кнопки.
 // Клавиши остаются в mouse_consumed_, чтобы их Up не ушёл в систему.
 void Remapper::stop_mouse() {
     move_up_ = move_down_ = move_left_ = move_right_ = false;
     scroll_up_ = scroll_down_ = false;
     acc_x_ = acc_y_ = scroll_acc_ = 0;
-    if (left_btn_held_)  { left_btn_held_ = false;  out_.mouse_button(MouseButton::Left,  Action::Up); }
-    if (right_btn_held_) { right_btn_held_ = false; out_.mouse_button(MouseButton::Right, Action::Up); }
+    if (!left_btn_keys_.empty())  { left_btn_keys_.clear();  out_.mouse_button(MouseButton::Left,  Action::Up); }
+    if (!right_btn_keys_.empty()) { right_btn_keys_.clear(); out_.mouse_button(MouseButton::Right, Action::Up); }
 }
 
 bool Remapper::mouse_active() const {
-    return caps_ && (move_up_ || move_down_ || move_left_ || move_right_ ||
-                     scroll_up_ || scroll_down_);
+    return mouse_enabled() && (move_up_ || move_down_ || move_left_ || move_right_ ||
+                               scroll_up_ || scroll_down_);
+}
+
+bool Remapper::any_down(const std::set<Key>& keys) const {
+    for (Key k : keys)
+        if (down_[static_cast<size_t>(k)]) return true;
+    return false;
 }
 
 void Remapper::advance(uint32_t now_ms) {
@@ -335,10 +387,12 @@ void Remapper::advance(uint32_t now_ms) {
     const int dx = (move_right_ ? 1 : 0) - (move_left_ ? 1 : 0);
     const int dy = (move_down_  ? 1 : 0) - (move_up_   ? 1 : 0);
     if (dx || dy) {
-        bool fast = false;
-        for (Key k : mouse_cfg_.fast_keys)
-            if (down_[static_cast<size_t>(k)]) { fast = true; break; }
-        const double speed = fast ? mouse_cfg_.fast_speed : mouse_cfg_.speed;
+        // Приоритет: турбо > ускорение > обычная скорость.
+        double speed = mouse_cfg_.speed;
+        if (any_down(mouse_cfg_.fast_keys)) speed = mouse_cfg_.fast_speed;
+        if (mouse_cfg_.turbo_speed > 0 && any_down(mouse_cfg_.turbo_keys))
+            speed = mouse_cfg_.turbo_speed;
+
         double dist = speed * dt / 1000.0;
         if (dx && dy) dist *= 0.70710678118654752;  // по диагонали не быстрее
         acc_x_ += dx * dist;

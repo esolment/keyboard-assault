@@ -24,7 +24,7 @@ const char* const kNames[] = {
 
 // Записывает всё, что ядро отправило. Одиночное событие: "Key+" (Down),
 // "Key-" (Up), "Key~" (Repeat). Пакет (send_frame): "[Key+ Key- ...]".
-// Мышь: "Move(dx,dy)", "LMB+"/"LMB-", "RMB+"/"RMB-", "Scroll(units)".
+// Мышь: "Move(dx,dy)", "LMB+"/"LMB-", "RMB+"/"RMB-", "Scroll(units)", лампочка "LED+"/"LED-".
 class RecordingOutput : public ka::Output {
 public:
     void send(ka::Key key, ka::Action action) override { add(fmt(key, action)); }
@@ -46,6 +46,7 @@ public:
             (a == ka::Action::Up ? "-" : "+"));
     }
     void scroll(int units) override { add("Scroll(" + std::to_string(units) + ")"); }
+    void set_mouse_indicator(bool on) override { add(on ? "LED+" : "LED-"); }
 
     // Возвращает записанное с прошлого вызова и очищает журнал.
     std::string take() { std::string r = log_; log_.clear(); return r; }
@@ -712,10 +713,438 @@ void test_config_fast_key_invalid_ignored() {
     };
     check(parse("banana") == def, "неизвестное имя игнорируется");
     check(parse("") == def, "пустое значение игнорируется");
-    check(parse("W") == def, "W занята управлением");
-    check(parse("e") == def, "E занята управлением");
+    check(parse("W").empty(), "W занята движением: ускорение отключено");
+    check(parse("e").empty(), "E занята кликом: ускорение отключено");
     check(parse("CapsLock") == def, "Caps нельзя");
     check(parse("g, banana") == def, "одно плохое имя — весь список игнорируется");
+}
+
+// ─── Настраиваемые сочетания ───────────────────────────────────────────────
+
+void test_caps_undo_default() {
+    Harness h;
+    h.down(Key::CapsLock);
+    check(h.down(Key::Z)); check(h.up(Key::Z));
+    check_eq(h.out.take(), "[LeftCtrl+ Z+ Z- LeftCtrl-]", "Caps+Z → Ctrl+Z");
+}
+
+void test_rebind_nav() {
+    Harness h;
+    ka::KeyBindings b;
+    b.nav_up = Key::T;
+    b.nav_left = Key::None;
+    h.r.set_key_bindings(b);
+    h.down(Key::CapsLock);
+    check(h.down(Key::T), "Caps+T теперь вверх");
+    check_eq(h.out.take(), "Up+", "Caps+T → Up");
+    h.up(Key::T);
+    h.out.take();
+    check(!h.down(Key::I), "старая клавиша I больше не навигация");
+    check(!h.down(Key::J), "none: Caps+J проходит");
+    check_eq(h.out.take(), "", "ничего не отправлено");
+}
+
+void test_rebind_clipboard() {
+    Harness h;
+    ka::KeyBindings b;
+    b.copy = Key::B;
+    b.paste = Key::None;
+    b.undo = Key::None;
+    h.r.set_key_bindings(b);
+    h.down(Key::CapsLock);
+    check(h.down(Key::B));
+    check_eq(h.out.take(), "[LeftCtrl+ C+ C- LeftCtrl-]", "Caps+B → Ctrl+C");
+    check(!h.down(Key::C), "C больше не копирование");
+    check(!h.down(Key::V), "none: Caps+V проходит");
+    check(!h.down(Key::Z), "none: Caps+Z проходит");
+}
+
+void test_rebind_word_delete() {
+    Harness h;
+    ka::KeyBindings b;
+    b.word_delete = Key::Delete;
+    h.r.set_key_bindings(b);
+    h.down(Key::CapsLock);
+    check(h.down(Key::Delete));
+    check_eq(h.out.take(), "[LeftCtrl+ Backspace+ Backspace- LeftCtrl-]", "Caps+Delete → Ctrl+Backspace");
+    check(h.up(Key::Delete), "up поглощён");
+    check(!h.down(Key::Backspace), "Backspace больше не удаляет слово");
+}
+
+void test_word_delete_none() {
+    Harness h;
+    ka::KeyBindings b;
+    b.word_delete = Key::None;
+    h.r.set_key_bindings(b);
+    h.down(Key::CapsLock);
+    check(!h.down(Key::Backspace), "none: Caps+Backspace проходит");
+    check_eq(h.out.take(), "", "ничего не отправлено");
+}
+
+void test_word_delete_up_swallowed() {
+    Harness h;
+    h.down(Key::CapsLock);
+    h.down(Key::Backspace);
+    h.out.take();
+    check(h.up(Key::Backspace), "up Backspace поглощён");
+    check_eq(h.out.take(), "", "ничего не отправлено");
+}
+
+void test_rebind_mouse_keys() {
+    Harness h;
+    ka::KeyBindings b;
+    b.mouse_up = Key::T;
+    b.scroll_up = Key::None;
+    h.r.set_key_bindings(b);
+    h.down(Key::CapsLock);
+    check(h.down(Key::T), "Caps+T — вверх");
+    h.tick(100);
+    check_eq(h.out.take(), "Move(0,-35)", "T двигает вверх");
+    check(!h.down(Key::W, 0), "W больше не движение");
+    h.up(Key::T, 0);
+    check(!h.down(Key::R), "none: Caps+R проходит");
+}
+
+// ─── Вторая клавиша ЛКМ ────────────────────────────────────────────────────
+
+void test_second_left_click_key() {
+    Harness h;
+    h.down(Key::CapsLock);
+    check(h.down(Key::Semicolon), "Caps+; поглощена");
+    check(h.up(Key::Semicolon));
+    check_eq(h.out.take(), "LMB+ LMB-", "; — левый клик");
+}
+
+void test_two_left_keys_hold_button_until_both_released() {
+    Harness h;
+    h.down(Key::CapsLock);
+    h.down(Key::E);
+    h.down(Key::Semicolon);
+    h.up(Key::E);
+    check_eq(h.out.take(), "LMB+", "кнопка нажата один раз и держится");
+    h.up(Key::Semicolon);
+    check_eq(h.out.take(), "LMB-", "отпущена, когда отпущены обе клавиши");
+}
+
+void test_second_left_key_is_always_left() {
+    Harness h;
+    ka::MouseSettings s;
+    s.invert_buttons = false;
+    h.r.set_mouse_settings(s);
+    h.down(Key::CapsLock);
+    h.down(Key::E); h.up(Key::E);
+    h.down(Key::Q); h.up(Key::Q);
+    h.down(Key::Semicolon); h.up(Key::Semicolon);
+    check_eq(h.out.take(), "RMB+ RMB- LMB+ LMB- LMB+ LMB-", "без инверсии ; остаётся левой");
+}
+
+void test_second_left_key_none() {
+    Harness h;
+    ka::KeyBindings b;
+    b.click_left2 = Key::None;
+    h.r.set_key_bindings(b);
+    h.down(Key::CapsLock);
+    check(!h.down(Key::Semicolon), "none: Caps+; проходит");
+}
+
+// ─── Турбо ─────────────────────────────────────────────────────────────────
+
+void test_turbo_speed() {
+    Harness h;
+    ka::MouseSettings s;
+    s.turbo_keys = {Key::Tab};
+    s.turbo_speed = 2000;
+    h.r.set_mouse_settings(s);
+    h.down(Key::CapsLock);
+    h.down(Key::D);
+    check(h.down(Key::Tab, 0), "Caps+Tab поглощён");
+    h.tick(100);
+    check_eq(h.out.take(), "Move(200,0)", "турбо 2000 px/с");
+    h.down(Key::Space, 0);
+    h.tick(100);
+    check_eq(h.out.take(), "Move(200,0)", "турбо приоритетнее обычного ускорения");
+    h.up(Key::Tab, 0);
+    h.tick(100);
+    check_eq(h.out.take(), "Move(60,0)", "без турбо — обычное ускорение");
+}
+
+void test_turbo_disabled_by_default() {
+    Harness h;
+    h.down(Key::CapsLock);
+    check(!h.down(Key::Tab), "по умолчанию Tab — обычная клавиша");
+}
+
+// ─── Режим переключения ────────────────────────────────────────────────────
+
+struct ToggleHarness : Harness {
+    ToggleHarness() {
+        ka::MouseSettings s;
+        s.toggle_mode = true;
+        r.set_mouse_settings(s);
+        ka::KeyBindings b;
+        b.mouse_toggle = Key::T;
+        r.set_key_bindings(b);
+    }
+    void toggle() { down(Key::CapsLock); down(Key::T); up(Key::T); up(Key::CapsLock); }
+};
+
+void test_toggle_caps_alone_does_not_enable() {
+    ToggleHarness h;
+    h.down(Key::CapsLock);
+    check(!h.down(Key::D), "в режиме переключения Caps+D — обычная D");
+    check(!h.r.needs_tick());
+}
+
+void test_toggle_on_off() {
+    ToggleHarness h;
+    h.down(Key::CapsLock);
+    check(h.down(Key::T), "Caps+T поглощён");
+    check(h.up(Key::T));
+    check_eq(h.out.take(), "LED+", "лампочка включена");
+    check(h.r.mouse_mode_on());
+    h.up(Key::CapsLock);
+
+    check(h.down(Key::D), "в режиме мыши D работает без Caps");
+    check(h.r.needs_tick());
+    h.tick(100);
+    check_eq(h.out.take(), "Move(35,0)", "курсор движется");
+    check(h.up(Key::D, 0));
+
+    h.down(Key::CapsLock);
+    h.down(Key::T); h.up(Key::T);
+    check_eq(h.out.take(), "LED-", "лампочка выключена");
+    check(!h.r.mouse_mode_on());
+    h.up(Key::CapsLock);
+    check(!h.down(Key::D), "после выключения D снова обычная");
+    check(!h.r.needs_tick());
+}
+
+void test_toggle_key_without_caps_passes() {
+    ToggleHarness h;
+    check(!h.down(Key::T), "T без Caps проходит");
+    check(!h.r.mouse_mode_on());
+    check_eq(h.out.take(), "", "ничего не отправлено");
+}
+
+void test_toggle_key_up_swallowed_after_caps_release() {
+    ToggleHarness h;
+    h.down(Key::CapsLock);
+    h.down(Key::T);
+    h.up(Key::CapsLock);
+    h.out.take();
+    check(h.up(Key::T), "поздний up переключателя поглощён");
+    check(h.r.mouse_mode_on(), "режим остался включённым");
+}
+
+void test_toggle_caps_release_keeps_mouse() {
+    ToggleHarness h;
+    h.toggle();
+    h.out.take();
+    h.down(Key::D);
+    h.down(Key::CapsLock, 0);
+    h.up(Key::CapsLock, 0);
+    h.tick(100);
+    check_eq(h.out.take(), "Move(35,0)", "отпускание Caps не останавливает мышь");
+}
+
+void test_toggle_off_releases_buttons() {
+    ToggleHarness h;
+    h.toggle();
+    h.out.take();
+    h.down(Key::E);
+    h.out.take();
+    h.down(Key::CapsLock);
+    h.down(Key::T);
+    check_eq(h.out.take(), "LMB- LED-", "кнопка отпущена при выключении режима");
+    h.up(Key::T);
+    h.up(Key::CapsLock);
+    check(h.up(Key::E), "поздний up E поглощён");
+    check_eq(h.out.take(), "", "второго отпускания нет");
+}
+
+void test_toggle_other_caps_combos_still_work() {
+    ToggleHarness h;
+    h.toggle();
+    h.out.take();
+    h.down(Key::CapsLock);
+    check(h.down(Key::C), "Caps+C работает и в режиме мыши");
+    check(h.down(Key::I), "навигация тоже");
+    check_eq(h.out.take(), "[LeftCtrl+ C+ C- LeftCtrl-] Up+", "Ctrl+C и стрелка");
+    h.up(Key::C);
+    h.up(Key::I);
+    h.up(Key::CapsLock);
+    h.out.take();
+    check(!h.down(Key::C), "C без Caps остаётся обычной");
+}
+
+void test_toggle_fast_key_without_caps() {
+    ToggleHarness h;
+    h.toggle();
+    h.out.take();
+    h.down(Key::D);
+    check(h.down(Key::Space, 0), "Space поглощается в режиме мыши");
+    h.tick(100);
+    check_eq(h.out.take(), "Move(60,0)", "ускорение без Caps");
+}
+
+void test_toggle_scroll_and_buttons() {
+    ToggleHarness h;
+    h.toggle();
+    h.out.take();
+    h.down(Key::R);
+    h.tick(100);
+    check_eq(h.out.take(), "Scroll(120)", "скролл без Caps");
+    h.up(Key::R, 0);
+    h.down(Key::E); h.up(Key::E);
+    check_eq(h.out.take(), "LMB+ LMB-", "клик без Caps");
+}
+
+void test_hold_mode_ignores_toggle_key() {
+    Harness h;
+    ka::KeyBindings b;
+    b.mouse_toggle = Key::T;
+    h.r.set_key_bindings(b);
+    h.down(Key::CapsLock);
+    check(!h.down(Key::T), "в режиме зажатия переключатель игнорируется");
+    check_eq(h.out.take(), "", "лампочка не трогается");
+}
+
+void test_hold_mode_no_indicator() {
+    Harness h;
+    h.down(Key::CapsLock);
+    h.down(Key::D);
+    h.up(Key::D);
+    h.up(Key::CapsLock);
+    check(h.out.take().find("LED") == std::string::npos, "в режиме зажатия лампочка не используется");
+}
+
+// ─── Конфиг: привязки, режим, турбо ────────────────────────────────────────
+
+void test_config_defaults_new() {
+    std::istringstream in("");
+    ka::Config c = ka::parse_config(in);
+    check(c.keys.undo == ka::Key::Z, "undo по умолчанию Z");
+    check(c.keys.click_left2 == ka::Key::Semicolon, "вторая ЛКМ по умолчанию ;");
+    check(c.keys.mouse_toggle == ka::Key::None, "переключатель по умолчанию none");
+    check(!c.mouse.toggle_mode, "режим по умолчанию — зажатие");
+    check(c.mouse.turbo_keys.empty(), "турбо-клавиша по умолчанию none");
+    check(c.mouse.turbo_speed == 0.0, "турбо-скорость по умолчанию none");
+    check(c.mouse.led == "caps", "лампочка по умолчанию caps");
+    check(c.warnings.empty(), "в пустом конфиге нет предупреждений");
+}
+
+void test_config_bindings() {
+    std::istringstream in(
+        "nav_up_key = T\n"
+        "nav_left_key=none\n"
+        "copy_key=b\n"
+        "undo_key=NONE\n"
+        "mouse_left_click_key2=;\n"
+        "mouse_move_up_key=Up\n"
+        "word_delete_key=Delete\n"
+        "scroll_down_key=Right Alt\n");
+    ka::Config c = ka::parse_config(in);
+    check(c.keys.nav_up == ka::Key::T, "nav_up_key=T");
+    check(c.keys.nav_left == ka::Key::None, "none");
+    check(c.keys.copy == ka::Key::B, "copy_key=b");
+    check(c.keys.undo == ka::Key::None, "undo none");
+    check(c.keys.click_left2 == ka::Key::Semicolon, "; как символ");
+    check(c.keys.mouse_up == ka::Key::Up, "mouse_move_up_key=Up");
+    check(c.keys.word_delete == ka::Key::Delete, "word_delete_key=Delete");
+    check(c.keys.scroll_down == ka::Key::RightAlt, "scroll_down_key=Right Alt");
+    check(c.warnings.empty(), "корректный конфиг без предупреждений");
+}
+
+void test_config_symbol_keys() {
+    ka::Key k;
+    check(ka::parse_key(";", k) && k == ka::Key::Semicolon, ";");
+    check(ka::parse_key("'", k) && k == ka::Key::Apostrophe, "'");
+    check(ka::parse_key("[", k) && k == ka::Key::LeftBracket, "[");
+    check(ka::parse_key("-", k) && k == ka::Key::Minus, "-");
+    check(ka::parse_key("=", k) && k == ka::Key::Equal, "=");
+    check(ka::parse_key("Period", k) && k == ka::Key::Period, "Period");
+    check(ka::parse_key("Comma", k) && k == ka::Key::Comma, "Comma");
+    check(ka::parse_key("Backslash", k) && k == ka::Key::Backslash, "Backslash");
+    check(!ka::parse_key("alt", k), "alt — две клавиши, для одиночной привязки нельзя");
+    check(!ka::parse_key("CapsLock", k), "CapsLock нельзя");
+}
+
+void test_config_binding_swap_has_no_conflict() {
+    std::istringstream in("nav_up_key=J\nnav_left_key=I\n");
+    ka::Config c = ka::parse_config(in);
+    check(c.keys.nav_up == ka::Key::J && c.keys.nav_left == ka::Key::I, "клавиши можно поменять местами");
+    check(c.warnings.empty(), "без предупреждений");
+}
+
+void test_config_binding_conflict() {
+    std::istringstream in("nav_up_key=W\n");
+    ka::Config c = ka::parse_config(in);
+    check(c.keys.nav_up == ka::Key::W, "раньше стоящее сочетание сохраняет клавишу");
+    check(c.keys.mouse_up == ka::Key::None, "позже стоящее отключено");
+    check(!c.warnings.empty(), "есть предупреждение");
+}
+
+void test_config_binding_invalid_and_unknown() {
+    std::istringstream in(
+        "nav_up_key=banana\n"
+        "copy_key=CapsLock\n"
+        "no_such_option=1\n");
+    ka::Config c = ka::parse_config(in);
+    check(c.keys.nav_up == ka::Key::I, "неверное значение — остаётся по умолчанию");
+    check(c.keys.copy == ka::Key::C, "CapsLock не принимается");
+    check(c.warnings.size() == 3, "три предупреждения");
+}
+
+void test_config_mouse_mode_and_toggle() {
+    std::istringstream in("mouse_mode = toggle\nmouse_toggle_key=Tab\nmouse_led=scrolllock\n");
+    ka::Config c = ka::parse_config(in);
+    check(c.mouse.toggle_mode, "mouse_mode=toggle");
+    check(c.keys.mouse_toggle == ka::Key::Tab, "mouse_toggle_key");
+    check(c.mouse.led == "scrolllock", "mouse_led");
+
+    std::istringstream in2("mouse_mode=hold\n");
+    check(!ka::parse_config(in2).mouse.toggle_mode, "mouse_mode=hold");
+
+    std::istringstream in3("mouse_mode=sometimes\n");
+    ka::Config c3 = ka::parse_config(in3);
+    check(!c3.mouse.toggle_mode && c3.warnings.size() == 1, "неверный режим игнорируется с предупреждением");
+}
+
+void test_config_led_names() {
+    std::istringstream in("mouse_led=input3::scrolllock\n");
+    check(ka::parse_config(in).mouse.led == "input3::scrolllock", "имя sysfs-лампочки сохраняется как есть");
+    std::istringstream in2("mouse_led=/sys/class/leds/foo/brightness\n");
+    check(ka::parse_config(in2).mouse.led == "/sys/class/leds/foo/brightness", "путь");
+    std::istringstream in3("mouse_led=none\n");
+    check(ka::parse_config(in3).mouse.led == "none", "none");
+}
+
+void test_config_turbo() {
+    std::istringstream in("mouse_turbo_key=Tab\nmouse_turbo_speed=2500\n");
+    ka::Config c = ka::parse_config(in);
+    check(c.mouse.turbo_keys == std::set<ka::Key>{ka::Key::Tab}, "mouse_turbo_key");
+    check(c.mouse.turbo_speed == 2500.0, "mouse_turbo_speed");
+    check(c.warnings.empty(), "без предупреждений");
+
+    std::istringstream in2("mouse_turbo_key=Tab\n");
+    ka::Config c2 = ka::parse_config(in2);
+    check(c2.mouse.turbo_keys.empty(), "клавиша без скорости — турбо отключено");
+    check(c2.warnings.size() == 1, "с предупреждением");
+
+    std::istringstream in3("mouse_turbo_key=Tab\nmouse_turbo_speed=none\n");
+    check(ka::parse_config(in3).mouse.turbo_keys.empty(), "скорость none — турбо отключено");
+
+    std::istringstream in4("mouse_turbo_speed=-1\n");
+    ka::Config c4 = ka::parse_config(in4);
+    check(c4.mouse.turbo_speed == 0.0 && c4.warnings.size() == 1, "неверная скорость игнорируется");
+}
+
+void test_config_turbo_key_conflicts_with_fast() {
+    std::istringstream in("mouse_turbo_key=Space\nmouse_turbo_speed=2000\n");
+    ka::Config c = ka::parse_config(in);
+    check(c.mouse.fast_keys.count(ka::Key::Space) == 1, "Space остаётся ускорением");
+    check(c.mouse.turbo_keys.empty(), "турбо на ту же клавишу отключено");
+    check(!c.warnings.empty(), "есть предупреждение");
 }
 
 }  // namespace
@@ -745,6 +1174,40 @@ int main() {
     test_fast_key_held_before_caps_counts();
     test_fast_key_none_disables_boost();
     test_config_parsing();
+    test_caps_undo_default();
+    test_rebind_nav();
+    test_rebind_clipboard();
+    test_rebind_word_delete();
+    test_word_delete_none();
+    test_word_delete_up_swallowed();
+    test_rebind_mouse_keys();
+    test_second_left_click_key();
+    test_two_left_keys_hold_button_until_both_released();
+    test_second_left_key_is_always_left();
+    test_second_left_key_none();
+    test_turbo_speed();
+    test_turbo_disabled_by_default();
+    test_toggle_caps_alone_does_not_enable();
+    test_toggle_on_off();
+    test_toggle_key_without_caps_passes();
+    test_toggle_key_up_swallowed_after_caps_release();
+    test_toggle_caps_release_keeps_mouse();
+    test_toggle_off_releases_buttons();
+    test_toggle_other_caps_combos_still_work();
+    test_toggle_fast_key_without_caps();
+    test_toggle_scroll_and_buttons();
+    test_hold_mode_ignores_toggle_key();
+    test_hold_mode_no_indicator();
+    test_config_defaults_new();
+    test_config_bindings();
+    test_config_symbol_keys();
+    test_config_binding_swap_has_no_conflict();
+    test_config_binding_conflict();
+    test_config_binding_invalid_and_unknown();
+    test_config_mouse_mode_and_toggle();
+    test_config_led_names();
+    test_config_turbo();
+    test_config_turbo_key_conflicts_with_fast();
     test_config_defaults();
     test_caps_clipboard();
     test_clipboard_without_caps_passes();

@@ -7,6 +7,7 @@
 
 #include <bitset>
 #include <initializer_list>
+#include <map>
 #include <set>
 
 #include "config.h"
@@ -47,18 +48,29 @@ public:
     // Плавный скролл: kScrollNotch единиц = один щелчок колеса,
     // положительное значение — вверх.
     virtual void scroll(int units) = 0;
+
+    // Индикатор режима мыши (лампочка клавиатуры), только в режиме
+    // переключения. Платформы без лампочки ничего не делают.
+    virtual void set_mouse_indicator(bool on) { (void)on; }
 };
 
 class Remapper {
 public:
-    explicit Remapper(Output& out) : out_(out) {}
+    explicit Remapper(Output& out) : out_(out) { rebuild_maps(); }
 
     // Включает расширенный набор функций (см. full_layout_devices в конфиге).
     // На Windows платформа вызывает это перед каждым событием, т.к. оно
     // зависит от устройства, с которого событие пришло.
     void set_full_layout(bool enabled) { full_layout_ = enabled; }
 
-    void set_mouse_settings(const MouseSettings& s) { mouse_cfg_ = s; }
+    // Применяет настройки мыши и привязки клавиш из конфига.
+    void configure(const Config& cfg) {
+        mouse_cfg_ = cfg.mouse;
+        bindings_  = cfg.keys;
+        rebuild_maps();
+    }
+    void set_mouse_settings(const MouseSettings& s) { mouse_cfg_ = s; rebuild_maps(); }
+    void set_key_bindings(const KeyBindings& b)     { bindings_ = b;  rebuild_maps(); }
 
     // true, пока нужно периодически вызывать tick() (идёт движение курсора
     // или скролл). Платформа держит таймер только на это время.
@@ -68,6 +80,9 @@ public:
     // и KeyEvent::time_ms). Безопасно вызывать в любое время.
     void tick(uint32_t now_ms) { advance(now_ms); }
 
+    // Режим переключения: сейчас включён режим мыши.
+    bool mouse_mode_on() const { return mouse_on_; }
+
     // Обрабатывает событие физической клавиши.
     // true  — событие поглощено, ядро само отправило замену через Output;
     // false — ядро им не занимается, платформа должна пропустить исходное
@@ -75,6 +90,11 @@ public:
     bool handle(const KeyEvent& e);
 
 private:
+    enum class MouseRole : uint8_t {
+        MoveUp, MoveDown, MoveLeft, MoveRight,
+        ClickLeft, ClickRight, ScrollUp, ScrollDown,
+    };
+
     // Каждый обработчик возвращает true, если поглотил событие.
     // Порядок вызова в handle() важен.
     bool handle_caps(const KeyEvent& e);
@@ -85,8 +105,12 @@ private:
     bool handle_caps_mouse(const KeyEvent& e);
     bool handle_caps_clipboard(const KeyEvent& e);
 
+    void rebuild_maps();
+    bool mouse_enabled() const { return mouse_cfg_.toggle_mode ? mouse_on_ : caps_; }
     bool mouse_active() const;
+    bool any_down(const std::set<Key>& keys) const;
     void advance(uint32_t now_ms);
+    void set_mouse_mode(bool on);
     void press_mouse_key(Key k);
     void release_mouse_key(Key k);
     void stop_mouse();
@@ -96,6 +120,14 @@ private:
 
     Output& out_;
     bool    full_layout_ = false;
+
+    MouseSettings mouse_cfg_;
+    KeyBindings   bindings_;
+
+    // Таблицы, построенные из настроек (rebuild_maps).
+    std::map<Key, Key>       nav_map_;     // физическая клавиша → стрелка/Home/End
+    std::map<Key, Key>       clip_map_;    // физическая клавиша → C/V/X/Z (с Ctrl)
+    std::map<Key, MouseRole> mouse_roles_;
 
     // Физическое состояние модификаторов.
     bool caps_  = false;
@@ -110,8 +142,12 @@ private:
     bool     has_last_delete_ = false;
     uint32_t last_delete_ms_  = 0;
 
-    // Физические клавиши, нажатые вместе с Caps и превращённые в навигацию.
+    // Физические клавиши, нажатые вместе с Caps и взятые обработчиками. Их Up
+    // и автоповтор поглощаются, даже если Caps уже отпущен.
     std::set<Key> nav_consumed_;
+    std::set<Key> word_consumed_;
+    std::set<Key> clip_consumed_;
+    std::set<Key> mouse_consumed_;
 
     // Физическое состояние всех клавиш и признак «свежего» нажатия текущего
     // события (Down без предшествующего Down: на Windows автоповтор приходит
@@ -119,15 +155,12 @@ private:
     std::bitset<kKeyCount> down_;
     bool fresh_ = false;
 
-    // Клавиши, взятые эмуляцией мыши / Caps+C,V,X. Их Up и автоповтор
-    // поглощаются, даже если Caps уже отпущен.
-    std::set<Key> mouse_consumed_;
-    std::set<Key> clip_consumed_;
-
-    MouseSettings mouse_cfg_;
+    // Эмуляция мыши.
+    bool mouse_on_ = false;  // режим переключения: мышь включена
     bool move_up_ = false, move_down_ = false, move_left_ = false, move_right_ = false;
     bool scroll_up_ = false, scroll_down_ = false;
-    bool left_btn_held_ = false, right_btn_held_ = false;
+    // Кнопка нажата, пока зажата хотя бы одна из её клавиш.
+    std::set<Key> left_btn_keys_, right_btn_keys_;
     double   acc_x_ = 0, acc_y_ = 0, scroll_acc_ = 0;
     uint32_t last_tick_ = 0;
 };
